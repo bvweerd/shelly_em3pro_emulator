@@ -8,7 +8,7 @@ COPY src/ ./src/
 COPY addon/run.sh /run.sh
 RUN chmod +x /run.sh
 
-HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=20s --start-period=30s --retries=3 \
   CMD python3 -m src.health || exit 1
 
 CMD ["/run.sh"]

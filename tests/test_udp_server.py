@@ -1,6 +1,7 @@
 """Tests for the UDP server module."""
 
 import json
+import socket
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -39,7 +40,7 @@ class TestUDPServer:
 
         assert server._host == "192.168.1.100"
         assert server._ports == [1010, 2220]
-        assert server._running is False
+        assert server._sockets == {}
 
     def test_init_default_ports(self, shelly_device, mock_data_manager):
         """Test UDPServer initialization with default ports."""
@@ -48,23 +49,22 @@ class TestUDPServer:
             data_manager=mock_data_manager,
         )
 
-        assert server._ports == [1010, 2220]
+        assert server._ports == [1010, 2220, 22222]
 
     @patch("src.servers.udp_server.socket.socket")
     def test_start_stop(self, mock_socket_class, udp_server):
         """Test starting and stopping the UDP server."""
         mock_socket = MagicMock()
+        mock_socket.recvfrom.side_effect = TimeoutError
         mock_socket_class.return_value = mock_socket
 
         udp_server.start()
 
-        assert udp_server._running is True
         assert len(udp_server._sockets) == 2
         assert len(udp_server._threads) == 2
 
         udp_server.stop()
 
-        assert udp_server._running is False
         assert len(udp_server._sockets) == 0
         assert len(udp_server._threads) == 0
 
@@ -72,6 +72,7 @@ class TestUDPServer:
     def test_start_already_running(self, mock_socket_class, udp_server):
         """Test starting when already running."""
         mock_socket = MagicMock()
+        mock_socket.recvfrom.side_effect = TimeoutError
         mock_socket_class.return_value = mock_socket
 
         udp_server.start()
@@ -246,84 +247,117 @@ class TestUDPServer:
 
 
 class TestUDPServerListenLoop:
-    """Tests for UDP server listen loop."""
+    """Tests over a real socket."""
 
     @pytest.fixture
-    def mock_data_manager(self, sample_meter_data):
-        """Create a mock data manager."""
-        manager = MagicMock()
-        manager.get_data.return_value = sample_meter_data
-        return manager
+    def port(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
 
-    def test_listen_loop_timeout(self, shelly_device, mock_data_manager):
-        """Test listen loop handles timeout correctly."""
-        server = UDPServer(
-            device=shelly_device,
-            data_manager=mock_data_manager,
-            host="127.0.0.1",
-            ports=[15998],
-        )
+    @pytest.fixture
+    def server(self, shelly_device, mock_data_manager, port):
+        server = UDPServer(shelly_device, mock_data_manager, "127.0.0.1", [port])
+        yield server
+        server.stop()
 
-        mock_socket = MagicMock()
-        mock_socket.recvfrom.side_effect = TimeoutError()
+    @staticmethod
+    def ask(port, data=b'{"id":1,"method":"EM.GetStatus"}'):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(3)
+            s.sendto(data, ("127.0.0.1", port))
+            return json.loads(s.recv(4096))
 
-        server._running = True
+    def test_answers_and_survives_garbage(self, server, port):
+        server.start()
+        for garbage in (
+            b"",
+            b"\xff\xfe",
+            b"[1]",
+            b"null",
+            b'{"method":[]}',
+            b"[" * 4000,
+        ):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.sendto(garbage, ("127.0.0.1", port))
+        assert self.ask(port)["result"]["total_act_power"] == 3000.001
 
-        # Run one iteration then stop
-        def stop_after_iteration(*args):
-            server._running = False
-            raise TimeoutError()
+    def test_stop_and_restart(self, server, port):
+        server.start()
+        thread = server._threads[0]
+        server.stop()
+        assert not thread.is_alive()
+        server.start()
+        assert self.ask(port)["id"] == 1
 
-        mock_socket.recvfrom.side_effect = stop_after_iteration
+    def test_port_in_use_can_be_retried(self, server, port):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as blocker:
+            blocker.bind(("127.0.0.1", port))
+            server.start()
+            assert server._sockets == {}
+        server.start()
+        assert self.ask(port)["id"] == 1
 
-        # Should complete without error
-        server._listen_loop(mock_socket, 15998)
+    def test_socket_error_does_not_end_the_loop(self, server):
+        """A single error used to stop the port until a restart."""
+        sock = MagicMock()
+        request = b'{"id":1,"method":"EM.GetStatus"}'
 
-    def test_listen_loop_os_error(self, shelly_device, mock_data_manager):
-        """Test listen loop handles OS error."""
-        server = UDPServer(
-            device=shelly_device,
-            data_manager=mock_data_manager,
-            host="127.0.0.1",
-            ports=[15997],
-        )
+        def stop(size):
+            server._stop_event.set()
+            raise TimeoutError
 
-        mock_socket = MagicMock()
-        mock_socket.recvfrom.side_effect = OSError("Socket error")
+        answers = iter([OSError("Network unreachable"), (request, ("127.0.0.1", 9))])
 
-        server._running = True
+        def recvfrom(size):
+            answer = next(answers, None)
+            if answer is None:
+                stop(size)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
 
-        # Should complete without error
-        server._listen_loop(mock_socket, 15997)
+        sock.recvfrom.side_effect = recvfrom
+        server._listen_loop(sock, 1010)
 
-    def test_listen_loop_processes_data(self, shelly_device, mock_data_manager):
-        """Test listen loop processes incoming data."""
-        server = UDPServer(
-            device=shelly_device,
-            data_manager=mock_data_manager,
-            host="127.0.0.1",
-            ports=[15996],
-        )
+        sock.sendto.assert_called_once()
 
-        mock_socket = MagicMock()
-        request = {"method": "EM.GetStatus", "id": 1, "params": {"id": 0}}
 
-        call_count = [0]
+class TestUDPAmplification:
+    """The source address of a request can be forged."""
 
-        def recvfrom_side_effect(size):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                return (json.dumps(request).encode(), ("127.0.0.1", 12345))
-            else:
-                server._running = False
-                raise TimeoutError()
+    @pytest.fixture
+    def server(self, shelly_device, mock_data_manager):
+        return UDPServer(shelly_device, mock_data_manager)
 
-        mock_socket.recvfrom.side_effect = recvfrom_side_effect
+    @staticmethod
+    def answers(server, address, requests=1):
+        sock = MagicMock()
+        for _ in range(requests):
+            server._handle_request(
+                sock, b'{"id":1,"method":"EM.GetStatus"}', (address, 5000), 1010
+            )
+        return sock.sendto.call_count
 
-        # Mock executor to avoid threading issues
-        with patch.object(server, "_executor") as mock_executor:
-            server._running = True
-            server._listen_loop(mock_socket, 15996)
+    def test_internet_addresses_are_ignored(self, server):
+        assert self.answers(server, "8.8.8.8") == 0
 
-            # Executor submit should have been called
-            mock_executor.submit.assert_called_once()
+    @pytest.mark.parametrize(
+        "address",
+        ["192.168.1.20", "10.0.0.5", "172.16.3.4", "169.254.1.1", "127.0.0.1"],
+    )
+    def test_local_addresses_are_answered(self, server, address):
+        assert self.answers(server, address) == 1
+
+    def test_rate_limit_per_client(self, server, monkeypatch):
+        now = [1000.0]
+        monkeypatch.setattr("src.servers.udp_server.time.monotonic", lambda: now[0])
+        assert self.answers(server, "192.168.1.20", 1000) == 40
+        assert self.answers(server, "192.168.1.21") == 1
+        now[0] += 1
+        assert self.answers(server, "192.168.1.20", 1000) == 20
+
+    def test_client_list_is_bounded(self, server):
+        for i in range(2000):
+            self.answers(server, f"10.0.{i // 256}.{i % 256}")
+        assert len(server._budgets) <= 256

@@ -15,6 +15,6 @@ services:
     volumes:
       - ../config.yaml:/app/config/config.yaml:ro
     environment:
-      - LOG_LEVEL=DEBUG
       - CONFIG_PATH=/app/config/config.yaml
+    command: ["python", "-m", "src.main", "--verbose"]
     restart: unless-stopped

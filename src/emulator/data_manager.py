@@ -205,7 +205,7 @@ class DataManager:
 
     def start(self) -> None:
         """Start the background polling thread."""
-        if self._poll_thread is not None:
+        if self._poll_thread is not None and self._poll_thread.is_alive():
             return
 
         # Run auto-discovery if enabled

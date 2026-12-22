@@ -5,13 +5,13 @@ import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
 from src.emulator import MeterData
+from src.health import check_tcp
 from src.servers.http_server import (
     HTTPServer,
-    JsonRpcError,
-    JsonRpcRequest,
     JsonRpcResponse,
 )
 
@@ -28,25 +28,6 @@ def get_free_port():
 class TestJsonRpcModels:
     """Tests for JSON-RPC Pydantic models."""
 
-    def test_json_rpc_request_defaults(self):
-        """Test JsonRpcRequest default values."""
-        req = JsonRpcRequest(method="test")
-        assert req.jsonrpc == "2.0"
-        assert req.method == "test"
-        assert req.params is None
-        assert req.id is None
-
-    def test_json_rpc_request_with_values(self):
-        """Test JsonRpcRequest with all values."""
-        req = JsonRpcRequest(
-            method="EM.GetStatus",
-            params={"id": 0},
-            id=123,
-        )
-        assert req.method == "EM.GetStatus"
-        assert req.params == {"id": 0}
-        assert req.id == 123
-
     def test_json_rpc_response_with_result(self):
         """Test JsonRpcResponse with result."""
         resp = JsonRpcResponse(result={"key": "value"}, id=1)
@@ -61,13 +42,6 @@ class TestJsonRpcModels:
         )
         assert resp.result is None
         assert resp.error["code"] == -32601
-
-    def test_json_rpc_error(self):
-        """Test JsonRpcError model."""
-        err = JsonRpcError(code=-32700, message="Parse error")
-        assert err.code == -32700
-        assert err.message == "Parse error"
-        assert err.data is None
 
 
 class TestHTTPServer:
@@ -201,33 +175,6 @@ class TestHTTPServer:
         assert "sys" in config
         assert "wifi" in config
         assert "em:0" in config
-
-    def test_compare_status_dicts_changed(self, http_server):
-        """Test _compare_status_dicts with changed status."""
-        old = {"em:0": {"a_act_power": 100}}
-        new = {"em:0": {"a_act_power": 200}}
-
-        assert http_server._compare_status_dicts(old, new) is True
-
-    def test_compare_status_dicts_unchanged(self, http_server):
-        """Test _compare_status_dicts with unchanged status."""
-        old = {"em:0": {"a_act_power": 100}}
-        new = {"em:0": {"a_act_power": 100}}
-
-        assert http_server._compare_status_dicts(old, new) is False
-
-    def test_compare_status_dicts_ignores_time(self, http_server):
-        """Test _compare_status_dicts ignores time fields."""
-        old = {"sys": {"time": "10:00", "unixtime": 1000, "uptime": 100}}
-        new = {"sys": {"time": "10:01", "unixtime": 1001, "uptime": 101}}
-
-        # Should be considered unchanged (time fields ignored)
-        assert http_server._compare_status_dicts(old, new) is False
-
-    def test_compare_status_dicts_empty(self, http_server):
-        """Test _compare_status_dicts with empty dict."""
-        assert http_server._compare_status_dicts({}, {"key": "value"}) is True
-        assert http_server._compare_status_dicts(None, {"key": "value"}) is True
 
     def test_device_id_from_device(self, http_server):
         """Test device_id comes from ShellyDevice."""
@@ -478,8 +425,6 @@ class TestHTTPServerWebSocket:
     @pytest.mark.asyncio
     async def test_send_status_update_client_disconnected(self, http_server):
         """Test _send_status_update when client disconnects."""
-        from fastapi import WebSocketDisconnect
-
         mock_ws = AsyncMock()
         mock_ws.send_text.side_effect = WebSocketDisconnect()
         http_server.websocket_clients[mock_ws] = "user_1"
@@ -541,3 +486,91 @@ class TestHTTPServerWebSocket:
 
         # Should handle exception
         await http_server._run_push_task()
+
+
+class TestUntrustedInput:
+    """Everything on the network can connect."""
+
+    @pytest.fixture
+    def client(self, shelly_device, mock_data_manager):
+        server = HTTPServer(shelly_device, mock_data_manager, "127.0.0.1", 18080)
+        with TestClient(server.app_instance) as client:
+            yield client
+
+    def test_response_frame_like_a_device(self, client):
+        frame = {"id": "a", "src": "me", "method": "EM.GetCTTypes"}
+        assert client.post("/rpc", json=frame).json() == {
+            "id": "a",
+            "src": "test-emulator",
+            "dst": "me",
+            "result": {"types": ["120A", "50A"]},
+        }
+
+    @pytest.mark.parametrize(
+        ("body", "code"),
+        [
+            ("nonsense", -32700),
+            ("[" * 5000, -32700),
+            ("[]", -32600),
+            ("null", -32600),
+            ("{}", -32600),
+            ('{"method": "EM.GetStatus", "params": [1]}', -32600),
+            ('{"method": "EM.GetStatus", "params": {"id": 1}}', -105),
+            ('{"method": "Shelly.GetComponents", "params": {"offset": "x"}}', -32000),
+        ],
+    )
+    def test_invalid_frames(self, client, body, code):
+        assert client.post("/rpc", content=body).json()["error"]["code"] == code
+        with client.websocket_connect("/rpc") as ws:
+            assert ws.receive_json()["method"] == "NotifyFullStatus"
+            ws.send_text(body)
+            while "error" not in (answer := ws.receive_json()):
+                pass
+            assert answer["error"]["code"] == code
+            ws.send_json({"id": 7, "method": "Shelly.GetDeviceInfo"})
+            while (answer := ws.receive_json()).get("id") != 7:
+                pass
+            assert answer["result"]["mac"] == "AABBCCDDEEFF"
+
+    def test_large_request_is_refused(self, client):
+        assert client.post("/rpc", content=b" " * 100_000).status_code == 413
+
+    def test_get_errors(self, client):
+        assert client.get("/rpc/No.Such").status_code == 404
+        assert client.get("/rpc/EM.GetStatus?id=3").json()["code"] == -105
+        assert client.get("/rpc/Shelly.GetComponents").json()["total"] == 2
+
+    @pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+    def test_no_interactive_docs(self, client, path):
+        assert client.get(path).status_code == 404
+
+    def test_websocket_from_another_site_is_refused(self, client):
+        headers = {"origin": "https://evil.example"}
+        with (
+            pytest.raises(WebSocketDisconnect),
+            client.websocket_connect("/rpc", headers=headers) as ws,
+        ):
+            ws.receive_json()
+
+    def test_websocket_from_the_same_site(self, client):
+        headers = {"origin": "http://testserver"}
+        with client.websocket_connect("/rpc", headers=headers) as ws:
+            assert ws.receive_json()["src"] == "test-emulator"
+
+
+def test_port_in_use_can_be_retried(shelly_device, mock_data_manager):
+    port = get_free_port()
+    server = HTTPServer(shelly_device, mock_data_manager, "127.0.0.1", port)
+    with socket.socket() as blocker:
+        blocker.bind(("127.0.0.1", port))
+        blocker.listen()
+        server.start()
+        server.server_thread.join(timeout=5)
+        assert not server.server_thread.is_alive()
+    server.start()
+    for _ in range(50):
+        if check_tcp("127.0.0.1", port):
+            break
+        time.sleep(0.1)
+    assert check_tcp("127.0.0.1", port)
+    server.stop()

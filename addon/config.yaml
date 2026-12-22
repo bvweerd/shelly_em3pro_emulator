@@ -6,7 +6,6 @@ url: "https://github.com/bvweerd/shelly_em3pro_emulator"
 arch: [amd64, aarch64]
 init: false
 homeassistant_api: true
-hassio_api: true
 host_network: true
 image: "ghcr.io/bvweerd/shelly_em3pro_emulator-addon"
 options:

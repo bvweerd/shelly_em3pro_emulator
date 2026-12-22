@@ -27,12 +27,22 @@ COPY src/ ./src/
 # Create config directory (user mounts their config here)
 RUN mkdir -p /app/config
 
+# Run without root. The ports below 1024 need this capability; do not combine it
+# with no-new-privileges, which makes the kernel ignore it.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libcap2-bin \
+    && setcap cap_net_bind_service=+ep "$(readlink -f "$(command -v python3)")" \
+    && apt-get purge -y --auto-remove libcap2-bin \
+    && rm -rf /var/lib/apt/lists/*
+USER 1000:1000
+
 # Expose ports
 # Modbus TCP
 EXPOSE 502
 # UDP JSON-RPC (old and new firmware)
 EXPOSE 1010/udp
 EXPOSE 2220/udp
+EXPOSE 22222/udp
 # HTTP API
 EXPOSE 80
 
@@ -41,8 +51,8 @@ ENV PYTHONUNBUFFERED=1
 ENV CONFIG_PATH=/app/config/config.yaml
 ENV VERSION=${VERSION}
 
-# Health check - verifies at least one server is responding
-HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+# Health check - verifies that every enabled server responds
+HEALTHCHECK --interval=30s --timeout=20s --start-period=30s --retries=3 \
     CMD python -m src.health
 
 # Run the emulator
