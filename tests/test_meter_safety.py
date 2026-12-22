@@ -11,7 +11,8 @@ from src.config import Settings, SpoofConfig, TotalsConfig
 from src.config.settings import DSMRConfig, HomeAssistantConfig
 from src.data_sources.dsmr_discovery import DSMRDiscovery
 from src.emulator import DataManager, MeterData, PhaseData, ShellyDevice
-from src.emulator.data_manager import MeterReadError, build_em_status
+from src.emulator.data_manager import MeterReadError
+from src.emulator.meter_data import build_em_status
 from src.servers import HTTPServer, UDPServer
 
 EM_REQUEST = {"id": 1, "method": "EM.GetStatus", "params": {"id": 0}}

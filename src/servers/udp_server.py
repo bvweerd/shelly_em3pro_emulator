@@ -7,7 +7,8 @@ import threading
 import time
 
 from ..config import get_logger
-from ..emulator.data_manager import DataManager, build_em_status
+from ..emulator.data_manager import DataManager
+from ..emulator.meter_data import build_em_status
 from ..emulator.shelly_device import ShellyDevice
 
 logger = get_logger(__name__)
