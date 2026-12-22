@@ -3,11 +3,9 @@ name: run-tests
 description: Run the full test suite and provide a summary
 ---
 
-# Run Tests
+# Run tests
 
-1. Run all tests: `pytest 2>&1`
-2. Summary: how many tests passed / failed / skipped
-3. On failure: show only the FAILED/ERROR lines with context and the relevant traceback
-4. If flaky asyncio tests fail: re-run with `pytest --timeout=30` to rule out timing issues
-5. For coverage: `pytest --cov=src --cov-report=term-missing 2>&1`
-6. Suggest fixes for repeated failures based on the error messages
+1. Run `pytest --cov=src --cov-report=term-missing`.
+2. Report how many passed, failed and were skipped, and the coverage.
+3. For each failure give the error, the relevant traceback lines and a proposed
+   fix. Do not weaken a test to make it pass.

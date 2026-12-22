@@ -47,7 +47,7 @@ services:
 #       - "1010:1010/udp"   # UDP JSON-RPC (firmware <= v224)
 #       - "2220:2220/udp"   # UDP JSON-RPC (firmware >= v226)
 #       - "22222:22222/udp" # UDP JSON-RPC (unicast)
-#       - "8812:8812"     # HTTP API (Gen2), servers.http.port
+#       - "8812:8812"       # HTTP API (Gen2), servers.http.port
 #     volumes:
 #       - ./config.yaml:/app/config/config.yaml:ro
 #     environment:

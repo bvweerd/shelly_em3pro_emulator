@@ -1,7 +1,7 @@
 # Development Docker Compose - for building from source
 #
 # This file is for development purposes.
-# For production use, see ../docker-compose.yml in the repository root.
+# For production use, see ../docker-compose.example.yml. Reads ../config.yaml.
 
 services:
   shelly-emulator:
