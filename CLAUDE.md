@@ -10,7 +10,6 @@ Python application that emulates a Shelly Pro 3EM energy meter for Marstek home 
 - Type check: `python -m mypy src/`
 - Pre-commit: `pre-commit run --all-files`
 - Validate emulator: `python tools/validate_emulator.py`
-- Bump version: `bump-my-version bump patch` (updates `src/__init__.py` and `addon/config.yaml`)
 
 ## Structure
 - `src/` — application source

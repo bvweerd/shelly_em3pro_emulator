@@ -1,4 +1,4 @@
-FROM python:3.14-slim
+FROM python:3.15-slim
 
 # Build arguments for versioning
 ARG VERSION=dev
@@ -11,20 +11,15 @@ LABEL org.opencontainers.image.description="Shelly Pro 3EM Emulator for Marstek 
 LABEL org.opencontainers.image.version="${VERSION}"
 LABEL org.opencontainers.image.created="${BUILD_DATE}"
 LABEL org.opencontainers.image.revision="${VCS_REF}"
-LABEL org.opencontainers.image.source="https://github.com/bvweerd/shelly-emulator"
+LABEL org.opencontainers.image.source="https://github.com/bvweerd/shelly_em3pro_emulator"
 LABEL org.opencontainers.image.licenses="MIT"
 
 # Set working directory
 WORKDIR /app
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    && rm -rf /var/lib/apt/lists/*
-
 # Copy requirements first for better caching
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --only-binary=:all: -r requirements.txt
 
 # Copy application code
 COPY src/ ./src/
