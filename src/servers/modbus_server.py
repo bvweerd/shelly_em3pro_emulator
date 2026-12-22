@@ -1,117 +1,37 @@
 """Modbus TCP server for Shelly Pro 3EM emulation."""
 
+import asyncio
 import threading
 
-from pymodbus.datastore import (
-    ModbusDeviceContext,
-    ModbusSequentialDataBlock,
-    ModbusServerContext,
-)
+from pymodbus.constants import ExcCodes
 from pymodbus.pdu.device import ModbusDeviceIdentification
-from pymodbus.server import ServerStop, StartTcpServer
+from pymodbus.server import ModbusTcpServer
+from pymodbus.simulator import DataType, SimData, SimDevice
 
 from ..config import get_logger
 from ..emulator.data_manager import DataManager
-from ..emulator.register_map import RegisterMap
+from ..emulator.register_map import DEVICE_OFFSET, RegisterMap
 from ..emulator.shelly_device import ShellyDevice
 
 logger = get_logger(__name__)
 
+# (first documented register, number of registers)
+DEVICE_INFO = (30000, 100)
+METER_BLOCKS = ((31000, 80), (31160, 70))
 
-class CustomModbusDeviceContext(ModbusDeviceContext):
-    """Custom slave context that reads from our register map."""
-
-    def __init__(self, register_map: RegisterMap, data_manager: DataManager):
-        """Initialize the custom slave context.
-
-        Args:
-            register_map: Register map for the Shelly device.
-            data_manager: Data manager for meter data.
-        """
-        # Create minimal data blocks required by parent class
-        # We override getValues/setValues so these won't be used
-        # Address must be >= 1 (pymodbus internally uses address-1 for SimData)
-        empty_block = ModbusSequentialDataBlock(1, [0])
-        super().__init__(
-            di=empty_block,
-            co=empty_block,
-            hr=empty_block,
-            ir=empty_block,
-        )
-        self._register_map = register_map
-        self._data_manager = data_manager
-
-    def getValues(self, fc_as_hex: int, address: int, count: int = 1) -> list[int]:
-        """Get register values.
-
-        Args:
-            fc_as_hex: Function code.
-            address: Starting address.
-            count: Number of registers.
-
-        Returns:
-            List of register values.
-        """
-        # Update register map with current data
-        data = self._data_manager.get_data()
-        self._register_map.set_data(data)
-
-        # Read from register map
-        # Modbus addresses are 0-based internally, but Shelly uses 30000+ addresses
-        # We need to handle both input registers (fc=4) and holding registers (fc=3)
-        actual_address = address
-
-        # Map function codes to register ranges
-        # FC 3 (holding registers) and FC 4 (input registers)
-        if fc_as_hex in (3, 4):
-            values = self._register_map.read_registers(actual_address, count)
-            logger.debug(
-                "Modbus read",
-                fc=fc_as_hex,
-                address=actual_address,
-                count=count,
-                values=values[:5] if len(values) > 5 else values,
-            )
-            return values
-
-        return [0] * count
-
-    def setValues(self, fc_as_hex: int, address: int, values: list[int]) -> None:
-        """Set register values (not implemented - read-only device)."""
-        logger.warning(
-            "Write attempt to read-only register",
-            fc=fc_as_hex,
-            address=address,
-        )
-
-    def validate(self, fc_as_hex: int, address: int, count: int = 1) -> bool:
-        """Validate register access.
-
-        Args:
-            fc_as_hex: Function code.
-            address: Starting address.
-            count: Number of registers.
-
-        Returns:
-            True if access is valid.
-        """
-        # Allow reads from device info and EM/EMData registers
-        if fc_as_hex in (3, 4):
-            # Device info: 30000-30099
-            # EM registers: 31000-31079
-            # EMData registers: 31160-31229
-            if 30000 <= address <= 30099:
-                return True
-            if 31000 <= address <= 31079:
-                return True
-            if 31160 <= address <= 31229:
-                return True
-
-        return False
+READ_FUNCTIONS = (3, 4)  # Holding registers and input registers
 
 
 class ModbusServer:
-    """Modbus TCP server for Shelly Pro 3EM emulation."""
+    """Modbus TCP server for Shelly Pro 3EM emulation.
+
+    Every register is served twice:
+
+    - at the documented number minus 30000 (e.g. 1013), in the layout of a real
+      device: 32-bit values with the low word first;
+    - at the documented number itself (e.g. 31013) with the high word first, as
+      this emulator has always done.
+    """
 
     def __init__(
         self,
@@ -138,55 +58,47 @@ class ModbusServer:
 
         self._register_map = RegisterMap(device)
         self._server_thread: threading.Thread | None = None
-        self._running = False
+        self._server: ModbusTcpServer | None = None
+        self._stopping = False
 
     def start(self) -> None:
-        """Start the Modbus server."""
-        if self._running:
+        """Start the Modbus server, or restart it if it has ended."""
+        if self._server_thread is not None and self._server_thread.is_alive():
             return
 
-        self._running = True
-        self._server_thread = threading.Thread(target=self._run_server, daemon=True)
-        self._server_thread.start()
-        logger.info(
-            "Modbus server started",
-            host=self._host,
-            port=self._port,
-            unit_id=self._unit_id,
+        self._stopping = False
+        self._server_thread = threading.Thread(
+            target=self._run_server, daemon=True, name="modbus"
         )
+        self._server_thread.start()
 
     def stop(self) -> None:
         """Stop the Modbus server."""
-        if not self._running:
+        self._stopping = True
+        thread, self._server_thread = self._server_thread, None
+        if thread is None:
             return
 
-        self._running = False
-        try:
-            ServerStop()
-        except Exception as e:
-            logger.debug("Error stopping server", error=str(e))
-
-        if self._server_thread:
-            self._server_thread.join(timeout=5.0)
-            self._server_thread = None
-
+        server = self._server
+        if server is not None and thread.is_alive():
+            try:
+                asyncio.run_coroutine_threadsafe(server.shutdown(), server.loop)
+            except RuntimeError as e:  # The loop ended in the meantime
+                logger.debug("Modbus server already ended", error=str(e))
+        thread.join(timeout=5.0)
         logger.info("Modbus server stopped")
 
     def _run_server(self) -> None:
-        """Run the Modbus server."""
-        # Create custom slave context
-        slave_context = CustomModbusDeviceContext(
-            self._register_map,
-            self._data_manager,
-        )
+        """Serve until stopped."""
+        try:
+            asyncio.run(self._serve())
+        except Exception as e:
+            if not self._stopping:
+                logger.error("Modbus server error", port=self._port, error=str(e))
+        finally:
+            self._server = None
 
-        # Create server context
-        context = ModbusServerContext(
-            devices={self._unit_id: slave_context},
-            single=False,
-        )
-
-        # Device identification
+    async def _serve(self) -> None:
         identity = ModbusDeviceIdentification()
         identity.VendorName = "Shelly"
         identity.ProductCode = self._device.model
@@ -195,12 +107,50 @@ class ModbusServer:
         identity.ModelName = self._device.model
         identity.MajorMinorRevision = self._device.firmware_version
 
-        try:
-            StartTcpServer(
-                context=context,
-                identity=identity,
-                address=(self._host, self._port),
-            )
-        except Exception as e:
-            if self._running:
-                logger.error("Modbus server error", error=str(e))
+        blocks = (DEVICE_INFO, *METER_BLOCKS)
+        device = SimDevice(
+            id=self._unit_id,
+            simdata=[
+                SimData(first - offset, count=count, datatype=DataType.REGISTERS)
+                for offset in (DEVICE_OFFSET, 0)
+                for first, count in blocks
+            ],
+            action=self._on_request,
+        )
+        server = ModbusTcpServer(
+            device, identity=identity, address=(self._host, self._port)
+        )
+        self._server = server
+        await server.serve_forever(background=True)
+        logger.info("Modbus server started", host=self._host, port=self._port)
+        if not self._stopping:
+            await server.serving
+
+    async def _on_request(
+        self,
+        function_code: int,
+        start_address: int,
+        address: int,
+        count: int,
+        registers: list[int],
+        set_values: list[int] | list[bool] | None,
+    ) -> ExcCodes | None:
+        """Fill the requested registers, or refuse the request.
+
+        pymodbus calls this for every request on a known address range and then
+        answers from ``registers``.
+        """
+        if function_code not in READ_FUNCTIONS or set_values is not None:
+            return ExcCodes.ILLEGAL_FUNCTION
+
+        documented = address if address >= DEVICE_OFFSET else address + DEVICE_OFFSET
+        data = self._data_manager.get_data()
+        if documented >= METER_BLOCKS[0][0] and not data.is_usable:
+            # An error, like a broken meter: never an old value
+            return ExcCodes.DEVICE_FAILURE
+
+        self._register_map.set_data(data)
+        values = self._register_map.read_registers(address, count)
+        offset = address - start_address
+        registers[offset : offset + count] = values
+        return None

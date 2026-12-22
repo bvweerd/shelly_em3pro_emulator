@@ -1,264 +1,170 @@
-"""Tests for the Modbus server module."""
+"""Tests for the Modbus server, over a real connection.
 
+An earlier version only tested the register callbacks with pymodbus mocked. Those
+tests stayed green when a pymodbus update stopped calling them.
+"""
+
+import socket
+import struct
 import time
-from unittest.mock import patch
 
 import pytest
 
-from src.emulator import RegisterMap
-from src.servers.modbus_server import CustomModbusDeviceContext, ModbusServer
+from src.emulator import MeterData
+from src.servers import ModbusServer
+
+from .conftest import ModbusTestClient, registers_to_float, registers_to_uint32
+
+ILLEGAL_FUNCTION, ILLEGAL_ADDRESS, DEVICE_FAILURE = 1, 2, 4
 
 
-class TestCustomModbusDeviceContext:
-    """Tests for the CustomModbusDeviceContext class."""
-
-    @pytest.fixture
-    def context(self, shelly_device, mock_data_manager):
-        """Create a CustomModbusDeviceContext for testing."""
-        register_map = RegisterMap(shelly_device)
-        return CustomModbusDeviceContext(register_map, mock_data_manager)
-
-    def test_init(self, shelly_device, mock_data_manager):
-        """Test context initialization."""
-        register_map = RegisterMap(shelly_device)
-        context = CustomModbusDeviceContext(register_map, mock_data_manager)
-
-        assert context._register_map is register_map
-        assert context._data_manager is mock_data_manager
-
-    def test_get_values_input_registers(
-        self, context, mock_data_manager, sample_meter_data
-    ):
-        """Test reading input registers (FC 4)."""
-        mock_data_manager.get_data.return_value = sample_meter_data
-
-        # Read device info registers (30000-30005 = MAC address)
-        values = context.getValues(4, 30000, 6)
-
-        assert len(values) == 6
-        mock_data_manager.get_data.assert_called()
-
-    def test_get_values_holding_registers(
-        self, context, mock_data_manager, sample_meter_data
-    ):
-        """Test reading holding registers (FC 3)."""
-        mock_data_manager.get_data.return_value = sample_meter_data
-
-        # Read EM registers
-        values = context.getValues(3, 31000, 2)
-
-        assert len(values) == 2
-
-    def test_get_values_unsupported_fc(
-        self, context, mock_data_manager, sample_meter_data
-    ):
-        """Test reading with unsupported function code."""
-        mock_data_manager.get_data.return_value = sample_meter_data
-
-        # FC 1 (coils) is not supported for our use case
-        values = context.getValues(1, 30000, 10)
-
-        assert values == [0] * 10
-
-    def test_set_values_logs_warning(self, context, caplog):
-        """Test that setValues logs a warning (read-only device)."""
-        import logging
-
-        with caplog.at_level(logging.WARNING):
-            context.setValues(6, 30000, [1, 2, 3])
-
-        # setValues should complete without error but the device is read-only
-
-    def test_validate_device_info_registers(self, context):
-        """Test validation of device info register range."""
-        # Valid device info range (30000-30099)
-        assert context.validate(4, 30000, 10) is True
-        assert context.validate(4, 30050, 1) is True
-        assert context.validate(4, 30099, 1) is True
-
-        # Just outside range
-        assert context.validate(4, 29999, 1) is False
-        assert context.validate(4, 30100, 1) is False
-
-    def test_validate_em_registers(self, context):
-        """Test validation of EM register range."""
-        # Valid EM range (31000-31079)
-        assert context.validate(4, 31000, 10) is True
-        assert context.validate(3, 31020, 2) is True
-        assert context.validate(4, 31079, 1) is True
-
-        # Just outside range
-        assert context.validate(4, 30999, 1) is False
-        assert context.validate(4, 31080, 1) is False
-
-    def test_validate_emdata_registers(self, context):
-        """Test validation of EMData register range."""
-        # Valid EMData range (31160-31229)
-        assert context.validate(4, 31160, 10) is True
-        assert context.validate(3, 31200, 2) is True
-        assert context.validate(4, 31229, 1) is True
-
-        # Just outside range
-        assert context.validate(4, 31159, 1) is False
-        assert context.validate(4, 31230, 1) is False
-
-    def test_validate_invalid_fc(self, context):
-        """Test validation with invalid function codes."""
-        # FC 1 (coils) and FC 2 (discrete inputs) should fail
-        assert context.validate(1, 30000, 10) is False
-        assert context.validate(2, 31000, 10) is False
-
-        # FC 5, 6 (write) should fail
-        assert context.validate(5, 30000, 1) is False
-        assert context.validate(6, 31000, 1) is False
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
-class TestModbusServer:
-    """Tests for the ModbusServer class."""
+def connect(port: int, unit_id: int = 1) -> ModbusTestClient:
+    client = ModbusTestClient("127.0.0.1", port, unit_id)
+    deadline = time.monotonic() + 5
+    while not client.connect():
+        assert time.monotonic() < deadline, "server did not start"
+        time.sleep(0.05)
+    return client
 
-    @pytest.fixture
-    def modbus_server(self, shelly_device, mock_data_manager):
-        """Create a ModbusServer for testing."""
-        return ModbusServer(
-            device=shelly_device,
-            data_manager=mock_data_manager,
-            host="127.0.0.1",
-            port=15502,
-            unit_id=1,
-        )
 
-    def test_init(self, shelly_device, mock_data_manager):
-        """Test ModbusServer initialization."""
-        server = ModbusServer(
-            device=shelly_device,
-            data_manager=mock_data_manager,
-            host="192.168.1.100",
-            port=1502,
-            unit_id=5,
-        )
+def device_float(registers: list[int]) -> float:
+    """Decode a float as clients of a real Shelly do: low word first."""
+    return registers_to_float(registers[::-1])
 
-        assert server._host == "192.168.1.100"
-        assert server._port == 1502
-        assert server._unit_id == 5
-        assert server._running is False
-        assert server._server_thread is None
 
-    def test_init_defaults(self, shelly_device, mock_data_manager):
-        """Test ModbusServer initialization with defaults."""
-        server = ModbusServer(
-            device=shelly_device,
-            data_manager=mock_data_manager,
-        )
+@pytest.fixture
+def server(shelly_device, mock_data_manager):
+    server = ModbusServer(shelly_device, mock_data_manager, "127.0.0.1", free_port())
+    server.start()
+    yield server
+    server.stop()
 
-        assert server._host == "0.0.0.0"
-        assert server._port == 502
-        assert server._unit_id == 1
 
-    @patch("src.servers.modbus_server.StartTcpServer")
-    def test_start(self, mock_start_server, modbus_server):
-        """Test starting the Modbus server."""
-        modbus_server.start()
+@pytest.fixture
+def client(server):
+    client = connect(server._port)
+    yield client
+    client.close()
 
-        assert modbus_server._running is True
-        assert modbus_server._server_thread is not None
-        assert modbus_server._server_thread.daemon is True
 
-        # Wait a moment for thread to start
-        time.sleep(0.1)
+@pytest.mark.parametrize("read", ["read_input_registers", "read_holding_registers"])
+def test_total_power(client, read):
+    assert registers_to_float(getattr(client, read)(31013, 2)) == 3000
+    assert device_float(getattr(client, read)(1013, 2)) == 3000
 
-        # Cleanup
-        modbus_server._running = False
 
-    @patch("src.servers.modbus_server.StartTcpServer")
-    def test_start_already_running(self, mock_start_server, modbus_server):
-        """Test starting when already running (should be no-op)."""
-        modbus_server._running = True
+def test_real_device_layout_in_one_read(client):
+    """Total and phase powers, the way existing Shelly clients poll them."""
+    registers = client.read_input_registers(1013, 53)
+    powers = [device_float(registers[i : i + 2]) for i in (0, 11, 31, 51)]
+    assert powers == [3000, 1150, 850, 1000]
 
-        modbus_server.start()
 
-        # Should not create a new thread
-        assert modbus_server._server_thread is None
+def test_export_is_negative(client, sample_meter_data):
+    sample_meter_data.phase_a.power = 0
+    sample_meter_data.phase_a.power_returned = 2500
+    assert device_float(client.read_input_registers(1024, 2)) == -2500
+    assert registers_to_float(client.read_input_registers(31024, 2)) == -2500
 
-    @patch("src.servers.modbus_server.ServerStop")
-    @patch("src.servers.modbus_server.StartTcpServer")
-    def test_stop(self, mock_start_server, mock_server_stop, modbus_server):
-        """Test stopping the Modbus server."""
-        modbus_server.start()
-        time.sleep(0.1)
 
-        modbus_server.stop()
+def test_energy_and_timestamp(client, sample_meter_data):
+    assert device_float(client.read_input_registers(1162, 2)) == 15_000_000
+    low, high = client.read_input_registers(1000, 2)
+    assert registers_to_uint32([high, low]) == int(sample_meter_data.timestamp)
 
-        assert modbus_server._running is False
-        mock_server_stop.assert_called_once()
 
-    @patch("src.servers.modbus_server.ServerStop")
-    def test_stop_not_running(self, mock_server_stop, modbus_server):
-        """Test stopping when not running (should be no-op)."""
-        modbus_server.stop()
+def test_device_info(client):
+    assert client.read_input_registers(30000, 3) == [0xAABB, 0xCCDD, 0xEEFF]
+    raw = struct.pack(">48H", *client.read_input_registers(0, 48))
+    assert raw[:12] == b"AABBCCDDEEFF"
+    assert raw[12:32].rstrip(b"\0") == b"SPEM-003CEBEU"
+    assert raw[32:].rstrip(b"\0") == b"Test Shelly Pro 3EM"
 
-        mock_server_stop.assert_not_called()
 
-    @patch("src.servers.modbus_server.ServerStop")
-    @patch("src.servers.modbus_server.StartTcpServer")
-    def test_stop_handles_server_stop_exception(
-        self, mock_start_server, mock_server_stop, modbus_server
-    ):
-        """Test stop handles ServerStop exceptions gracefully."""
-        mock_server_stop.side_effect = Exception("Stop error")
+def test_read_starting_halfway_a_value(client):
+    assert (
+        client.read_input_registers(31014, 1)
+        == client.read_input_registers(31013, 2)[1:]
+    )
 
-        modbus_server.start()
-        time.sleep(0.1)
 
-        # Should not raise
-        modbus_server.stop()
+@pytest.mark.parametrize("block", [0, 30000])
+def test_no_current_reading_is_an_error(client, mock_data_manager, block):
+    """The server must keep its last registers to itself."""
+    client.read_input_registers(block + 1013, 2)
+    mock_data_manager.get_data.return_value = MeterData()
+    for address in (1000, 1013, 1064, 1162):
+        with pytest.raises(ValueError, match=f"error: {DEVICE_FAILURE}"):
+            client.read_input_registers(block + address, 2)
+    assert client.read_input_registers(block + 6, 1), "device info stays readable"
 
-        assert modbus_server._running is False
 
-    @patch("src.servers.modbus_server.StartTcpServer")
-    def test_run_server_creates_context(self, mock_start_server, modbus_server):
-        """Test that _run_server creates proper Modbus context."""
-        modbus_server._running = True
+@pytest.mark.parametrize(
+    ("address", "count"),
+    [(500, 1), (1079, 2), (1080, 1), (29999, 2), (31079, 2), (31230, 1), (65535, 1)],
+)
+def test_unknown_addresses(client, address, count):
+    with pytest.raises(ValueError, match=f"error: {ILLEGAL_ADDRESS}"):
+        client.read_input_registers(address, count)
 
-        # Call _run_server directly
-        modbus_server._run_server()
 
-        # Verify StartTcpServer was called
-        mock_start_server.assert_called_once()
-        call_kwargs = mock_start_server.call_args[1]
+def test_writes_are_refused(client):
+    before = client.read_input_registers(31013, 2)
+    client.sock.send(struct.pack(">HHHBBHH", 9, 0, 6, 1, 6, 31013, 1))
+    response = client.sock.recv(1024)
+    assert response[7:9] == bytes([0x86, ILLEGAL_FUNCTION])
+    assert client.read_input_registers(31013, 2) == before
 
-        assert "context" in call_kwargs
-        assert "identity" in call_kwargs
-        assert call_kwargs["address"] == ("127.0.0.1", 15502)
 
-    @patch("src.servers.modbus_server.StartTcpServer")
-    def test_run_server_identity(self, mock_start_server, modbus_server):
-        """Test that device identity is set correctly."""
-        modbus_server._running = True
-        modbus_server._run_server()
+def test_coils_are_refused(client):
+    client.sock.send(struct.pack(">HHHBBHH", 9, 0, 6, 1, 1, 31013, 1))
+    assert client.sock.recv(1024)[7] == 0x81
 
-        call_kwargs = mock_start_server.call_args[1]
-        identity = call_kwargs["identity"]
 
-        assert identity.VendorName == "Shelly"
-        assert identity.ProductCode == "SPEM-003CEBEU"
-        assert identity.ProductName == "Shelly Pro 3EM"
+def test_garbage_does_not_stop_the_server(server, client):
+    client.sock.send(b"\xff" * 300)
+    assert connect(server._port).read_input_registers(31013, 2)
 
-    @patch("src.servers.modbus_server.StartTcpServer")
-    def test_run_server_handles_exception(self, mock_start_server, modbus_server):
-        """Test that _run_server handles exceptions."""
-        mock_start_server.side_effect = Exception("Server error")
-        modbus_server._running = True
 
-        # Should not raise
-        modbus_server._run_server()
+def test_other_unit_id_is_refused(server, client):
+    with pytest.raises(ValueError, match="Modbus error"):
+        connect(server._port, unit_id=7).read_input_registers(31013, 2)
 
-    @patch("src.servers.modbus_server.StartTcpServer")
-    def test_run_server_exception_when_not_running(
-        self, mock_start_server, modbus_server
-    ):
-        """Test that _run_server doesn't log error if stopped intentionally."""
-        mock_start_server.side_effect = Exception("Server stopped")
-        modbus_server._running = False  # Server was stopped intentionally
 
-        # Should not raise
-        modbus_server._run_server()
+def test_start_is_idempotent_and_restarts(server, client):
+    thread = server._server_thread
+    server.start()
+    assert server._server_thread is thread
+
+    client.close()
+    server.stop()
+    server.stop()
+    assert not thread.is_alive()
+
+    server.start()
+    assert connect(server._port).read_input_registers(31013, 2)
+
+
+def test_port_in_use_can_be_retried(shelly_device, mock_data_manager):
+    with socket.socket() as blocker:
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen()
+        port = blocker.getsockname()[1]
+        server = ModbusServer(shelly_device, mock_data_manager, "127.0.0.1", port)
+        server.start()
+        server._server_thread.join(timeout=5)
+        assert not server._server_thread.is_alive()
+    server.start()
+    assert connect(port).read_input_registers(31013, 2)
+    server.stop()
+
+
+def test_defaults(shelly_device, mock_data_manager):
+    server = ModbusServer(shelly_device, mock_data_manager)
+    assert (server._host, server._port, server._unit_id) == ("0.0.0.0", 502, 1)
