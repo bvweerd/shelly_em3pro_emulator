@@ -1,21 +1,8 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+Only the latest release gets security fixes.
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
-
-| Version | Supported          |
-| ------- | ------------------ |
-| 5.1.x   | :white_check_mark: |
-| 5.0.x   | :x:                |
-| 4.0.x   | :white_check_mark: |
-| < 4.0   | :x:                |
-
-## Reporting a Vulnerability
-
-Use this section to tell people how to report a vulnerability.
-
-Tell them where to go, how often they can expect to get an update on a
-reported vulnerability, what to expect if the vulnerability is accepted or
-declined, etc.
+Report a vulnerability privately through
+[GitHub private vulnerability reporting](https://github.com/bvweerd/shelly_em3pro_emulator/security/advisories/new),
+not in a public issue. Include the version, the configuration (without tokens)
+and the steps to reproduce.

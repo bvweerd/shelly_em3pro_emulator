@@ -52,5 +52,4 @@ tools/
 
 ## Versioning
 - Single version in `src/__init__.py` (`__version__`) and `addon/config.yaml`
-- Use `bump-my-version bump patch|minor|major` to update both atomically
 - Releases via git tags (`v2.0.2`) trigger CI Docker builds
