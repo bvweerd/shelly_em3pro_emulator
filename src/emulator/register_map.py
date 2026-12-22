@@ -5,6 +5,7 @@ https://shelly-api-docs.shelly.cloud/gen2/ComponentsAndServices/EM/
 https://shelly-api-docs.shelly.cloud/gen2/ComponentsAndServices/EMData/
 """
 
+import math
 import struct
 import time
 from collections.abc import Callable
@@ -355,7 +356,7 @@ class RegisterMap:
         # Total active energy (31162-31163)
         def get_total_energy(rm: "RegisterMap") -> list[int]:
             energy = rm._data.total_energy if rm._data else 0.0
-            return self._float_to_registers(energy)
+            return self._float_to_registers(math.nan if energy is None else energy)
 
         self._registers[31162] = RegisterDefinition(
             address=31162,
@@ -368,7 +369,7 @@ class RegisterMap:
         # Total returned energy (31164-31165)
         def get_total_returned(rm: "RegisterMap") -> list[int]:
             energy = rm._data.total_energy_returned if rm._data else 0.0
-            return self._float_to_registers(energy)
+            return self._float_to_registers(math.nan if energy is None else energy)
 
         self._registers[31164] = RegisterDefinition(
             address=31164,

@@ -178,35 +178,54 @@ DSMR_PATTERNS = {
     # ELECTRICITY_USED_TARIFF_1/2, ELECTRICITY_DELIVERED_TARIFF_1/2
     # Dutch: Tariff 1 = low (night/weekend), Tariff 2 = normal (peak)
     "energy_consumption_tariff_1": [
-        r"sensor\..*energy_consumption.*tariff.*1$",
+        r"sensor\..*energy_consumption.*tariff?.*1$",
         r"sensor\..*electricity_used_tariff_1$",
         r"sensor\..*electricity.*tariff_1$",
-        r"sensor\..*energy_delivered.*tariff.*1$",  # HA DSMR naming variant
+        r"sensor\..*energy_delivered.*tariff?.*1$",  # HA DSMR naming variant
         r"sensor\..*energie.*dal$",  # Dutch (low tariff)
         r"sensor\..*energie.*tarief.*1$",  # Dutch
     ],
     "energy_consumption_tariff_2": [
-        r"sensor\..*energy_consumption.*tariff.*2$",
+        r"sensor\..*energy_consumption.*tariff?.*2$",
         r"sensor\..*electricity_used_tariff_2$",
         r"sensor\..*electricity.*tariff_2$",
-        r"sensor\..*energy_delivered.*tariff.*2$",  # HA DSMR naming variant
+        r"sensor\..*energy_delivered.*tariff?.*2$",  # HA DSMR naming variant
         r"sensor\..*energie.*piek$",  # Dutch (peak tariff)
         r"sensor\..*energie.*tarief.*2$",  # Dutch
     ],
     "energy_production_tariff_1": [
-        r"sensor\..*energy_production.*tariff.*1$",
+        r"sensor\..*energy_production.*tariff?.*1$",
         r"sensor\..*electricity_delivered_tariff_1$",
-        r"sensor\..*energy_returned.*tariff.*1$",
+        r"sensor\..*energy_returned.*tariff?.*1$",
         r"sensor\..*teruglevering.*dal$",  # Dutch (low tariff)
         r"sensor\..*teruglevering.*tarief.*1$",  # Dutch
     ],
     "energy_production_tariff_2": [
-        r"sensor\..*energy_production.*tariff.*2$",
+        r"sensor\..*energy_production.*tariff?.*2$",
         r"sensor\..*electricity_delivered_tariff_2$",
-        r"sensor\..*energy_returned.*tariff.*2$",
+        r"sensor\..*energy_returned.*tariff?.*2$",
         r"sensor\..*teruglevering.*piek$",  # Dutch (peak tariff)
         r"sensor\..*teruglevering.*tarief.*2$",  # Dutch
     ],
+}
+
+# Entities that match a pattern but measure something else
+EXCLUDED = re.compile(r"_(sags?|swells?)_", re.IGNORECASE)
+
+# Prefer entities that name the meter, so that for example
+# sensor.dishwasher_power_consumption is not taken for the grid power.
+METER_HINT = re.compile(
+    r"dsmr|electricity_meter|smart_?meter|slimme_?meter|fluvius|elektriciteit"
+    r"|electricite|[._]p1_",
+    re.IGNORECASE,
+)
+
+# First word of the DSMR_PATTERNS key -> units the entity may have
+ALLOWED_UNITS = {
+    "power": ("mW", "W", "kW", "MW"),
+    "voltage": ("mV", "V", "kV"),
+    "current": ("mA", "A"),
+    "energy": ("Wh", "kWh", "MWh"),
 }
 
 
@@ -323,7 +342,12 @@ class DSMRDiscovery:
 
             # Try to find DSMR entities by pattern matching
             entity_ids = [s["entity_id"] for s in sensors]
-            matched = self._match_entities(entity_ids)
+            units = {
+                s["entity_id"]: unit
+                for s in sensors
+                if (unit := (s.get("attributes") or {}).get("unit_of_measurement"))
+            }
+            matched = self._match_entities(entity_ids, units)
 
             # Fill in discovered entities
             result.power_total = matched.get("power_consumption", "")
@@ -380,26 +404,42 @@ class DSMRDiscovery:
 
         return result
 
-    def _match_entities(self, entity_ids: list[str]) -> dict[str, str]:
+    def _match_entities(
+        self, entity_ids: list[str], units: dict[str, str] | None = None
+    ) -> dict[str, str]:
         """Match entity IDs against DSMR patterns.
 
         Args:
             entity_ids: List of all entity IDs.
+            units: Unit of measurement per entity ID, where known.
 
         Returns:
             Dictionary mapping pattern names to matched entity IDs.
         """
+        units = units or {}
         matched = {}
 
-        for pattern_name, patterns in DSMR_PATTERNS.items():
-            for pattern in patterns:
-                regex = re.compile(pattern, re.IGNORECASE)
-                for entity_id in entity_ids:
-                    if regex.match(entity_id):
-                        matched[pattern_name] = entity_id
-                        break
-                if pattern_name in matched:
-                    break
+        for name, patterns in DSMR_PATTERNS.items():
+            allowed = ALLOWED_UNITS[name.split("_")[0]]
+            candidates = [
+                entity_id
+                for pattern in patterns
+                for entity_id in entity_ids
+                if re.match(pattern, entity_id, re.IGNORECASE)
+                and not EXCLUDED.search(entity_id)
+                and units.get(entity_id, allowed[0]) in allowed
+            ]
+            if not candidates:
+                continue
+            hinted = [e for e in candidates if METER_HINT.search(e)]
+            matched[name] = (hinted or candidates)[0]
+            if name.startswith("power") and not hinted and len(set(candidates)) > 1:
+                logger.warning(
+                    "Several entities could be the meter; configure them manually "
+                    "if the chosen one is wrong",
+                    chosen=matched[name],
+                    candidates=sorted(set(candidates)),
+                )
 
         return matched
 
@@ -414,12 +454,7 @@ class DSMRDiscovery:
                 "No DSMR entities discovered",
                 hint="Check if DSMR integration is configured in Home Assistant",
             )
-            if result.all_entities:
-                logger.warning(
-                    "Sensors found in Home Assistant (none matched DSMR patterns):",
-                )
-                for entity_id in sorted(result.all_entities):
-                    logger.warning("  sensor: %s", entity_id)
+            logger.debug("Sensors in Home Assistant", sensors=result.all_entities)
             return
 
         logger.info(
@@ -427,6 +462,15 @@ class DSMRDiscovery:
             count=len(matched),
             is_three_phase=result.is_three_phase,
         )
+
+        for consumption in [n for n in matched if n.startswith("power_consumption")]:
+            production = consumption.replace("consumption", "production")
+            if production not in matched:
+                logger.warning(
+                    "No entity found for returned power: export will read as 0 W "
+                    "unless the consumption entity goes negative",
+                    consumption=matched[consumption],
+                )
 
         for name, entity_id in matched.items():
             logger.debug("Discovered entity", name=name, entity_id=entity_id)

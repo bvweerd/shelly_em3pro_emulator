@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 from ..config import PhaseConfig, Settings, TotalsConfig, get_logger
 from ..data_sources import HomeAssistantClient, discover_dsmr_entities
+from ..data_sources.homeassistant import POWER_UNITS
 
 logger = get_logger(__name__)
 
@@ -36,8 +37,9 @@ class PhaseData:
         """Calculate derived values from primary measurements."""
         # Apparent power: magnitude = V × I, sign follows active power
         # direction (negative = export) to match real Shelly Pro 3EM.
+        # It is never below the active power; DSMR rounds current to whole amps.
         if self.apparent_power == 0.0 and self.voltage > 0:
-            magnitude = self.voltage * abs(self.current)
+            magnitude = max(self.voltage * abs(self.current), abs(self.active_power))
             sign = -1 if self.active_power < 0 else 1
             self.apparent_power = sign * magnitude
 
@@ -47,7 +49,19 @@ class PhaseData:
             )
 
 
-DATA_STALE_TIMEOUT = 120  # seconds before data is considered stale
+# Longest age of a constant reading when Home Assistant cannot confirm that the
+# meter still reports (see HomeAssistantClient.get_live_age).
+UNCONFIRMED_MAX_AGE = 300.0
+
+# No house connection reaches this per phase (3x80 A is 18 kW per phase).
+MAX_PHASE_POWER_W = 100_000.0
+PLAUSIBLE_VOLTAGE = (80.0, 300.0)
+
+AUTH_FAILURE_POLL_INTERVAL = 60.0
+
+
+class MeterReadError(Exception):
+    """A configured power entity has no usable value."""
 
 
 @dataclass
@@ -59,19 +73,29 @@ class MeterData:
     phase_c: PhaseData = field(default_factory=PhaseData)
 
     # Totals
-    total_energy: float = 0.0  # Wh
-    total_energy_returned: float = 0.0  # Wh
+    # Wh; None = configured but not read yet. Never report 0 for that: consumers
+    # treat a counter going 0 -> real value as consumption.
+    total_energy: float | None = 0.0
+    total_energy_returned: float | None = 0.0
 
     # Metadata
-    timestamp: float = 0.0
+    timestamp: float = 0.0  # When the meter reported, not when it was fetched
     is_valid: bool = False
+    max_age: float = 60.0
 
     @property
     def is_stale(self) -> bool:
         """Check if data is too old to be considered reliable."""
-        return (
-            self.timestamp > 0 and (time.time() - self.timestamp) > DATA_STALE_TIMEOUT
-        )
+        if self.timestamp <= 0:
+            return False
+        age = time.time() - self.timestamp
+        # A clearly negative age means the system clock was set back.
+        return age > self.max_age or age < -self.max_age
+
+    @property
+    def is_usable(self) -> bool:
+        """Whether the data may be served as the current reading."""
+        return self.is_valid and not self.is_stale
 
     @property
     def total_power(self) -> float:
@@ -100,6 +124,10 @@ class MeterData:
 def build_em_status(meter_data: MeterData, em_id: int = 0) -> dict:
     """Build the EM component status dict from meter data.
 
+    Without a current reading every measurement is null, as the Shelly API
+    allows, with the error ``power_meter_failure``. An old value must never look
+    current: batteries regulate on it.
+
     Args:
         meter_data: Current meter data.
         em_id: EM component ID (default 0).
@@ -107,45 +135,34 @@ def build_em_status(meter_data: MeterData, em_id: int = 0) -> dict:
     Returns:
         Dictionary with EM status fields.
     """
-    no_data = not meter_data or not meter_data.is_valid or meter_data.is_stale
-    errors = ["power_meter_failure"] if no_data else []
+    usable = meter_data.is_usable
 
-    # Always use actual phase data so defaults (230 V, 50 Hz, PF=1.0) are
-    # preserved even before the first successful fetch.
-    pa = meter_data.phase_a
-    pb = meter_data.phase_b
-    pc = meter_data.phase_c
+    def number(value: float, digits: int) -> float | None:
+        return round(value, digits) if usable else None
 
-    return {
-        "id": em_id,
-        "a_current": round(pa.current, 3),
-        "a_voltage": round(pa.voltage, 1),
-        "a_act_power": round(pa.active_power, 1),
-        "a_aprt_power": round(pa.apparent_power, 1),
-        "a_pf": round(pa.power_factor, 2),
-        "a_freq": round(pa.frequency, 1),
-        "a_errors": [],
-        "b_current": round(pb.current, 3),
-        "b_voltage": round(pb.voltage, 1),
-        "b_act_power": round(pb.active_power, 1),
-        "b_aprt_power": round(pb.apparent_power, 1),
-        "b_pf": round(pb.power_factor, 2),
-        "b_freq": round(pb.frequency, 1),
-        "b_errors": [],
-        "c_current": round(pc.current, 3),
-        "c_voltage": round(pc.voltage, 1),
-        "c_act_power": round(pc.active_power, 1),
-        "c_aprt_power": round(pc.apparent_power, 1),
-        "c_pf": round(pc.power_factor, 2),
-        "c_freq": round(pc.frequency, 1),
-        "c_errors": [],
+    status: dict = {"id": em_id}
+    for name, phase in (
+        ("a", meter_data.phase_a),
+        ("b", meter_data.phase_b),
+        ("c", meter_data.phase_c),
+    ):
+        status |= {
+            f"{name}_current": number(phase.current, 3),
+            f"{name}_voltage": number(phase.voltage, 1),
+            f"{name}_act_power": number(phase.active_power, 1),
+            f"{name}_aprt_power": number(phase.apparent_power, 1),
+            f"{name}_pf": number(phase.power_factor, 2),
+            f"{name}_freq": number(phase.frequency, 1),
+            f"{name}_errors": [],
+        }
+    return status | {
         "n_current": None,
         "n_errors": [],
-        "total_current": round(meter_data.total_current, 3),
-        "total_act_power": round(meter_data.total_power, 1),
-        "total_aprt_power": round(meter_data.total_apparent_power, 1),
+        "total_current": number(meter_data.total_current, 3),
+        "total_act_power": number(meter_data.total_power, 1),
+        "total_aprt_power": number(meter_data.total_apparent_power, 1),
         "user_calibrated_phase": [],
-        "errors": errors,
+        "errors": [] if usable else ["power_meter_failure"],
     }
 
 
@@ -165,6 +182,8 @@ class DataManager:
         self._poll_thread: threading.Thread | None = None
         # Track last_updated timestamps per entity to sync with P1 meter updates
         self._last_timestamps: dict[str, str | None] = {}
+        self._cycle_ages: list[float] = []
+        self._last_problem: str | None = None
 
         # Initialize Home Assistant client
         ha_config = settings.homeassistant
@@ -191,6 +210,11 @@ class DataManager:
 
         # Run auto-discovery if enabled
         if self._settings.dsmr.auto_discover:
+            if self._settings.dsmr.single_phase or self._settings.dsmr.three_phase:
+                logger.warning(
+                    "Manually configured entities are only a fallback while "
+                    "auto_discover is on; set it to false to use them"
+                )
             self._run_discovery()
 
         self._stop_event.clear()
@@ -198,12 +222,17 @@ class DataManager:
         self._poll_thread.start()
         logger.info("Data manager started")
 
-    def _needs_discovery(self) -> bool:
-        """Check if auto-discovery should be retried."""
-        return (
-            self._settings.dsmr.auto_discover
-            and not self._settings.dsmr.has_any_entity()
-        )
+    def _needs_discovery(self, seconds_since_last: float) -> bool:
+        """Check if auto-discovery should be retried.
+
+        Every 30 s until entities are known; every 5 minutes while the known
+        ones give no reading, because they may have been renamed or removed.
+        """
+        if not self._settings.dsmr.auto_discover:
+            return False
+        if not self._settings.dsmr.has_any_entity():
+            return seconds_since_last >= 30
+        return seconds_since_last >= 300 and not self.get_data().is_usable
 
     def _run_discovery(self) -> None:
         """Run DSMR entity auto-discovery."""
@@ -353,126 +382,96 @@ class DataManager:
 
     def _poll_loop(self) -> None:
         """Background polling loop."""
-        poll_interval = self._settings.homeassistant.poll_interval
-        discovery_retry_interval = 30  # seconds between discovery retries
-        last_discovery_time: float = 0.0
+        poll_interval = max(0.1, self._settings.homeassistant.poll_interval)
+        last_discovery = time.monotonic()
 
         while not self._stop_event.is_set():
-            # Retry auto-discovery if no entities configured yet
-            if self._needs_discovery():
-                now = time.time()
-                if now - last_discovery_time >= discovery_retry_interval:
-                    logger.info(
-                        "Retrying DSMR auto-discovery (no entities configured yet)",
-                    )
-                    self._run_discovery()
-                    last_discovery_time = now
+            if self._needs_discovery(time.monotonic() - last_discovery):
+                self._run_discovery()
+                last_discovery = time.monotonic()
 
             try:
                 self._fetch_data()
+                self._report_problem(
+                    None if self.get_data().is_usable else "the meter reading is stale"
+                )
+            except MeterReadError as e:
+                self._report_problem(str(e))
             except Exception as e:
-                logger.error("Error fetching data", error=str(e))
-                # Mark data as invalid if fetch fails and data is stale
-                with self._lock:
-                    if self._data.is_stale:
-                        self._data.is_valid = False
+                self._report_problem(f"unexpected error: {e}")
 
-            self._stop_event.wait(poll_interval)
+            # Home Assistant may ban an address that keeps failing to log in.
+            wait = (
+                AUTH_FAILURE_POLL_INTERVAL
+                if self._ha_client.auth_failed is True
+                else poll_interval
+            )
+            self._stop_event.wait(wait)
+
+    def _report_problem(self, problem: str | None) -> None:
+        """Log a change in availability once instead of on every poll."""
+        if problem == self._last_problem:
+            return
+        self._last_problem = problem
+        if problem is None:
+            logger.info("Meter data available")
+        else:
+            logger.warning("No current meter data", reason=problem)
 
     def _fetch_data(self) -> None:
-        """Fetch data from Home Assistant.
+        """Fetch one reading from Home Assistant.
 
-        Fetches all power entities via get_entity_with_unit() (single request per entity),
-        tracks their timestamps, and skips updating cached data if nothing changed.
+        The cached reading is only replaced by a complete one. When reading fails
+        it stays in place and goes stale, it is never refreshed.
+
+        Raises:
+            MeterReadError: If the meter has no usable reading.
         """
-        dsmr = self._settings.dsmr
+        new_data = MeterData(max_age=self._settings.homeassistant.max_data_age)
+        now = time.time()
+        spoof_power = self._read_spoof_power() if self._spoof_configured else None
 
-        new_data = MeterData()
-        new_data.timestamp = time.time()
-        any_changed = False
-        has_power_entities = False
+        try:
+            any_changed = self._read_power(new_data)
+            new_data.timestamp = now - self._reading_age(new_data)
+        except MeterReadError:
+            # Part of this reading was not stored, so the next one is a change.
+            self._last_timestamps.clear()
+            if spoof_power is None:
+                raise
+            # A spoofed value does not depend on the meter.
+            new_data = MeterData(max_age=new_data.max_age)
+            any_changed = True
 
-        if dsmr.is_three_phase():
-            for phase_name, phase_data in [
-                ("phase_a", new_data.phase_a),
-                ("phase_b", new_data.phase_b),
-                ("phase_c", new_data.phase_c),
-            ]:
-                config = dsmr.get_phase_config(phase_name)
-                changed = self._fetch_phase_data(config, phase_data)
-                if changed:
-                    any_changed = True
-                if config.power or config.power_returned:
-                    has_power_entities = True
-        else:
-            power_entity = dsmr.get_single_phase_power()
-            if power_entity:
-                has_power_entities = True
-                ev = self._ha_client.get_entity_with_unit(power_entity)
-                if ev.converted_value is not None:
-                    old_ts = self._last_timestamps.get(power_entity)
-                    if ev.last_updated != old_ts:
-                        any_changed = True
-                        self._last_timestamps[power_entity] = ev.last_updated
-                    power = ev.converted_value
-                    if power >= 0:
-                        new_data.phase_a.power = power
-                    else:
-                        new_data.phase_a.power_returned = abs(power)
-
-        if not has_power_entities:
-            logger.warning(
-                "No power entities found for timestamp check, will poll every cycle."
-            )
-
-        if (
-            not any_changed
-            and self._data.is_valid
-            and has_power_entities
-            and not self._spoof_configured
-        ):
-            # No sensor changed but we can still reach HA — refresh timestamp
-            # to prevent the cache from being marked stale after DATA_STALE_TIMEOUT
+        if spoof_power is None and not any_changed and self._data.is_valid:
             with self._lock:
-                self._data.timestamp = time.time()
-            logger.debug("Skipping data fetch: no sensor data changed")
+                self._data.timestamp = new_data.timestamp
+                self._data.max_age = new_data.max_age
             return
 
-        # Fetch energy totals (auto_convert handles kWh -> Wh conversion)
-        totals = dsmr.get_totals()
-        if totals.energy_delivered:
-            value = self._ha_client.get_value(totals.energy_delivered)
-            if value is not None:
-                new_data.total_energy = value
+        totals = self._settings.dsmr.get_totals()
+        new_data.total_energy = self._read_energy(
+            totals.energy_delivered,
+            totals.energy_delivered_tariff_1,
+            totals.energy_delivered_tariff_2,
+            previous=self._data.total_energy,
+        )
+        new_data.total_energy_returned = self._read_energy(
+            totals.energy_returned,
+            totals.energy_returned_tariff_1,
+            totals.energy_returned_tariff_2,
+            previous=self._data.total_energy_returned,
+        )
 
-        if totals.energy_returned:
-            value = self._ha_client.get_value(totals.energy_returned)
-            if value is not None:
-                new_data.total_energy_returned = value
-
-        # Handle tariff-based energy if main totals not available
-        # DSMR typically uses ELECTRICITY_USED_TARIFF_1/2 and ELECTRICITY_DELIVERED_TARIFF_1/2
-        if new_data.total_energy == 0:
-            t1 = self._ha_client.get_value(totals.energy_delivered_tariff_1) or 0
-            t2 = self._ha_client.get_value(totals.energy_delivered_tariff_2) or 0
-            new_data.total_energy = t1 + t2  # Already converted by get_value
-
-        if new_data.total_energy_returned == 0:
-            t1 = self._ha_client.get_value(totals.energy_returned_tariff_1) or 0
-            t2 = self._ha_client.get_value(totals.energy_returned_tariff_2) or 0
-            new_data.total_energy_returned = t1 + t2
-
-        # Calculate derived values
         for phase in [new_data.phase_a, new_data.phase_b, new_data.phase_c]:
             phase.calculate_derived()
 
-        new_data.is_valid = self._ha_client.is_connected()
+        if spoof_power is not None:
+            self._apply_spoof(new_data, spoof_power, now)
+            # The real reading is not stored; fetch it anew after spoofing.
+            self._last_timestamps.clear()
 
-        # Apply spoof overrides if configured
-        if self._spoof_configured:
-            new_data = self._apply_spoof(new_data)
-
-        # Update cached data
+        new_data.is_valid = True
         with self._lock:
             self._data = new_data
 
@@ -482,153 +481,194 @@ class DataManager:
             phase_a_power=new_data.phase_a.active_power,
             phase_b_power=new_data.phase_b.active_power,
             phase_c_power=new_data.phase_c.active_power,
-            valid=new_data.is_valid,
         )
 
-    def _apply_spoof(self, data: MeterData) -> MeterData:
-        """Override meter data with spoofed values when spoofing is active.
+    def _phase_configs(self) -> list[tuple[str, PhaseConfig]]:
+        """Return the entities per phase; a single-phase total goes on phase A."""
+        dsmr = self._settings.dsmr
+        if dsmr.is_three_phase():
+            return [
+                (name, dsmr.get_phase_config(name))
+                for name in ("phase_a", "phase_b", "phase_c")
+            ]
+        return [("phase_a", dsmr.get_single_phase_config())]
 
-        Reads the enable_sensor (binary_sensor) and power_entity (input_number)
-        from Home Assistant every poll cycle.  When active, the real DSMR power
-        readings are replaced by the spoofed value distributed equally across
-        the three phases.  Energy totals continue to accumulate based on the
-        spoofed power so that connected integrations see consistent data.
+    def _read_power(self, data: MeterData) -> bool:
+        """Read all phases into data and return whether any entity changed."""
+        self._cycle_ages = []
+        configs = self._phase_configs()
+        if not any(c.power or c.power_returned for _, c in configs):
+            raise MeterReadError("no power entities are configured or discovered")
 
-        Args:
-            data: Freshly-fetched MeterData with real DSMR values.
+        changed = False
+        for name, config in configs:
+            if self._fetch_phase_data(config, getattr(data, name)):
+                changed = True
+        return changed
 
-        Returns:
-            MeterData with spoofed power and accumulated energy applied when
-            spoofing is active, or the original data unchanged when inactive.
+    def _reading_age(self, data: MeterData) -> float:
+        """Return how long ago the meter reported.
+
+        Home Assistant keeps the last value when telegrams stop, so a frozen
+        reading has to be recognised by its age.
         """
+        if not self._cycle_ages:
+            return 0.0
+        age = min(self._cycle_ages)
+        if age <= data.max_age:
+            return age
+
+        # The states API does not show repeated reports of the same value.
+        entity_ids = [
+            entity_id
+            for _, config in self._phase_configs()
+            for entity_id in (config.power, config.power_returned)
+            if entity_id
+        ]
+        live_age = self._ha_client.get_live_age(entity_ids)
+        if live_age is not None:
+            return live_age
+        data.max_age = max(data.max_age, UNCONFIRMED_MAX_AGE)
+        return age
+
+    def _read_energy(
+        self, total: str, tariff_1: str, tariff_2: str, previous: float | None
+    ) -> float | None:
+        """Read an energy counter in Wh, from the total or the sum of the tariffs.
+
+        A counter that cannot be read keeps its previous value: a drop would be
+        booked as a meter reset.
+        """
+        value = self._ha_client.get_value(total) if total else None
+        if value:
+            return value
+
+        tariffs = [e for e in (tariff_1, tariff_2) if e]
+        if tariffs:
+            values = [self._ha_client.get_value(e) for e in tariffs]
+            if all(v is not None for v in values):
+                return sum(v for v in values if v is not None)
+        if value is not None or not (total or tariffs):
+            return 0.0
+        return previous or None
+
+    def _read_spoof_power(self) -> float | None:
+        """Return the spoofed power in W, or None to serve the real reading."""
         cfg = self._settings.spoof
-        now = time.time()
+        active = bool(self._ha_client.get_bool_state(cfg.enable_sensor))
+        power = self._ha_client.get_value(cfg.power_entity) if active else None
 
-        spoof_active = self._ha_client.get_bool_state(cfg.enable_sensor)
-        if spoof_active is None:
-            spoof_active = False
+        if active != self._spoof_active:
+            logger.info("Power spoofing switched", active=active)
+            self._spoof_last_tick = 0.0
+        self._spoof_active = active
 
-        # --- state-transition bookkeeping ---
-        if spoof_active and not self._spoof_active:
-            # Spoofing just switched on — capture energy baselines
+        if power is not None and abs(power) > MAX_PHASE_POWER_W:
+            logger.warning("Ignoring implausible spoof power", power_w=power)
+            return None
+        return power
+
+    def _apply_spoof(self, data: MeterData, spoof_power: float, now: float) -> None:
+        """Replace the reading by the spoofed power, spread over three phases.
+
+        The energy counters continue from their real value when spoofing started
+        and accumulate the spoofed power, so that consumers see consistent data.
+        """
+        if self._spoof_last_tick == 0.0:
             self._spoof_last_tick = now
-            self._spoof_energy_baseline = data.total_energy
-            self._spoof_energy_returned_baseline = data.total_energy_returned
+            self._spoof_energy_baseline = data.total_energy or 0.0
+            self._spoof_energy_returned_baseline = data.total_energy_returned or 0.0
             self._spoof_accumulated_energy = 0.0
             self._spoof_accumulated_returned = 0.0
-            logger.info(
-                "Power spoofing activated",
-                energy_baseline_wh=data.total_energy,
-                energy_returned_baseline_wh=data.total_energy_returned,
-            )
 
-        if not spoof_active and self._spoof_active:
-            logger.info("Power spoofing deactivated")
-
-        self._spoof_active = spoof_active
-
-        if not spoof_active:
-            return data
-
-        # --- read spoofed power value ---
-        spoof_power = self._ha_client.get_value(cfg.power_entity)
-        if spoof_power is None:
-            spoof_power = 0.0
-
-        # --- accumulate energy since last tick ---
-        dt_h = (now - self._spoof_last_tick) / 3600.0
-        if spoof_power >= 0:
-            self._spoof_accumulated_energy += spoof_power * dt_h
-        else:
-            self._spoof_accumulated_returned += abs(spoof_power) * dt_h
+        energy = abs(spoof_power) * max(0.0, now - self._spoof_last_tick) / 3600.0
         self._spoof_last_tick = now
+        if spoof_power >= 0:
+            self._spoof_accumulated_energy += energy
+        else:
+            self._spoof_accumulated_returned += energy
 
-        # --- override phase power / current ---
         per_phase = spoof_power / 3.0
         for phase in [data.phase_a, data.phase_b, data.phase_c]:
-            if per_phase >= 0:
-                phase.power = per_phase
-                phase.power_returned = 0.0
-            else:
-                phase.power = 0.0
-                phase.power_returned = abs(per_phase)
-            # Derive current at unity power factor (approximate)
-            phase.current = abs(per_phase) / phase.voltage if phase.voltage > 0 else 0.0
+            phase.power = max(per_phase, 0.0)
+            phase.power_returned = max(-per_phase, 0.0)
+            phase.current = abs(per_phase) / phase.voltage
             phase.apparent_power = 0.0  # reset so calculate_derived recomputes
             phase.calculate_derived()
 
-        # --- override energy totals ---
+        data.timestamp = now
         data.total_energy = self._spoof_energy_baseline + self._spoof_accumulated_energy
         data.total_energy_returned = (
             self._spoof_energy_returned_baseline + self._spoof_accumulated_returned
         )
 
-        logger.debug(
-            "Spoof applied",
-            spoof_power_w=spoof_power,
-            per_phase_w=per_phase,
-            accumulated_energy_wh=self._spoof_accumulated_energy,
-            accumulated_returned_wh=self._spoof_accumulated_returned,
-        )
-
-        return data
-
-    def _fetch_phase_data(self, config: "PhaseConfig", phase_data: PhaseData) -> bool:
+    def _fetch_phase_data(self, config: PhaseConfig, phase_data: PhaseData) -> bool:
         """Fetch data for a single phase.
 
-        Uses get_entity_with_unit() for power entities to combine value fetching
-        and timestamp tracking into a single request.
-
-        Note: Many DSMR meters don't provide voltage readings. In this case,
-        the default value of 230V is used. Current is often available but
-        power readings are the most reliable.
+        Many DSMR meters provide no voltage; then 230 V is used. A missing
+        current is derived from the power.
 
         Args:
             config: Phase configuration with entity IDs.
             phase_data: PhaseData object to update.
 
         Returns:
-            True if any power entity timestamp changed (new data available).
-        """
-        any_changed = False
+            True if any power entity changed since the previous poll.
 
-        # Voltage (often not available in DSMR - uses default 230V)
+        Raises:
+            MeterReadError: If a configured power entity has no usable value.
+        """
+        changed = False
+
         if config.voltage:
             value = self._ha_client.get_value(config.voltage)
-            if value is not None:
+            low, high = PLAUSIBLE_VOLTAGE
+            if value is not None and low <= value <= high:
                 phase_data.voltage = value
-        # If no voltage entity configured or unavailable, keep default (230V)
 
-        # Current (usually available as INSTANTANEOUS_CURRENT_L1/L2/L3)
+        current = None
         if config.current:
-            value = self._ha_client.get_value(config.current)
-            if value is not None:
-                phase_data.current = value
+            current = self._ha_client.get_value(config.current)
 
-        # Active power consumption (INSTANTANEOUS_ACTIVE_POWER_Lx_POSITIVE)
-        # Uses get_entity_with_unit to get value + timestamp in one request
         if config.power:
-            ev = self._ha_client.get_entity_with_unit(config.power)
-            if ev.converted_value is not None:
-                old_ts = self._last_timestamps.get(config.power)
-                if ev.last_updated != old_ts:
-                    any_changed = True
-                    self._last_timestamps[config.power] = ev.last_updated
-                if ev.converted_value >= 0:
-                    phase_data.power = ev.converted_value
-                else:
-                    phase_data.power_returned = abs(ev.converted_value)
+            power, changed = self._read_power_entity(config.power)
+            if power >= 0:
+                phase_data.power = power
+            else:
+                phase_data.power_returned = -power
 
-        # Active power production/return (INSTANTANEOUS_ACTIVE_POWER_Lx_NEGATIVE)
-        # Uses get_entity_with_unit to get value + timestamp in one request
-        # (only if not already set from negative power above)
+        # A negative consumption already is the return
         if config.power_returned and phase_data.power_returned == 0.0:
-            ev = self._ha_client.get_entity_with_unit(config.power_returned)
-            if ev.converted_value is not None:
-                old_ts = self._last_timestamps.get(config.power_returned)
-                if ev.last_updated != old_ts:
-                    any_changed = True
-                    self._last_timestamps[config.power_returned] = ev.last_updated
-                phase_data.power_returned = ev.converted_value
+            power, return_changed = self._read_power_entity(config.power_returned)
+            # Some sources report the returned power as a negative number.
+            phase_data.power_returned = abs(power)
+            changed = changed or return_changed
 
-        return any_changed
+        phase_data.current = (
+            abs(current)
+            if current is not None
+            else abs(phase_data.active_power) / phase_data.voltage
+        )
+        return changed
+
+    def _read_power_entity(self, entity_id: str) -> tuple[float, bool]:
+        """Return the power in W and whether the entity changed.
+
+        Raises:
+            MeterReadError: If the value is missing or implausible. Treating it as
+                0 W would make a battery regulate on a wrong total.
+        """
+        entity = self._ha_client.get_entity_with_unit(entity_id)
+        value = entity.converted_value
+        if value is None:
+            raise MeterReadError(f"{entity_id} has no value")
+        if entity.unit and entity.unit not in POWER_UNITS:
+            raise MeterReadError(f"{entity_id} is in {entity.unit}, not a power unit")
+        if abs(value) > MAX_PHASE_POWER_W:
+            raise MeterReadError(f"{entity_id} is implausible: {value:.0f} W")
+
+        if entity.age is not None:
+            self._cycle_ages.append(entity.age)
+        changed = entity.last_updated != self._last_timestamps.get(entity_id)
+        self._last_timestamps[entity_id] = entity.last_updated
+        return value, changed

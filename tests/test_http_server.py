@@ -127,14 +127,14 @@ class TestHTTPServer:
         assert "total_act_power" in status
 
     def test_get_em_status_invalid_data(self, http_server, mock_data_manager):
-        """Test _get_em_status with invalid data returns zeros with error flag."""
+        """Test _get_em_status with invalid data returns null with error flag."""
         invalid_data = MeterData(is_valid=False)
         mock_data_manager.get_data.return_value = invalid_data
 
         status = http_server._get_em_status(0)
 
         assert status["id"] == 0
-        assert status["total_act_power"] == 0.0
+        assert status["total_act_power"] is None
         assert "power_meter_failure" in status["errors"]
 
     def test_get_emdata_status(self, http_server):
@@ -146,14 +146,14 @@ class TestHTTPServer:
         assert "total_act_ret" in status
 
     def test_get_emdata_status_invalid_data(self, http_server, mock_data_manager):
-        """Test _get_emdata_status with invalid data returns zeros."""
+        """Test _get_emdata_status with invalid data returns null."""
         invalid_data = MeterData(is_valid=False)
         mock_data_manager.get_data.return_value = invalid_data
 
         status = http_server._get_emdata_status(0)
 
         assert status["id"] == 0
-        assert status["total_act"] == 0.0
+        assert status["total_act"] is None
 
     def test_get_sys_status(self, http_server):
         """Test _get_sys_status method."""
