@@ -4,7 +4,7 @@
 shelly:
   device_id: "shellypro3em-emulator"
   device_name: "Shelly Pro 3EM Emulator"
-  # MAC address (will be generated if not specified)
+  # Give each emulator its own MAC address when you run more than one
   #mac_address: "AA:BB:CC:DD:EE:FF"
 
 # Server settings
@@ -96,6 +96,12 @@ dsmr:
   #   # energy_delivered_tariff_2: "sensor.electricity_meter_energy_consumption_tariff_2"
   #   # energy_returned_tariff_1: "sensor.electricity_meter_energy_production_tariff_1"
   #   # energy_returned_tariff_2: "sensor.electricity_meter_energy_production_tariff_2"
+
+# Power spoofing, for testing: report a fixed power (in W, negative = export)
+# while the switch entity is on
+# spoof:
+#   enable_sensor: "input_boolean.marstek_spoof_active"
+#   power_entity: "input_number.marstek_spoof_power_w"
 
 # Logging configuration
 logging:
