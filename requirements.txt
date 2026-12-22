@@ -1,7 +1,7 @@
 pymodbus==3.16.3
 pyyaml==6.0.5
 # Follows pytest-httpx, which supports one minor version of httpx at a time.
-httpx==0.28.1
+httpx==0.29.0
 structlog==26.1.0
 fastapi==0.168.4
 uvicorn==0.58.0
