@@ -4,6 +4,10 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # pytest-httpx pins httpx to one minor version; raise them together.
+      - dependency-name: "httpx"
+        update-types: ["version-update:semver-minor"]
     groups:
       python:
         patterns: ["*"]

@@ -16,6 +16,9 @@ from typing import Any
 from .data_manager import MeterData
 from .shelly_device import ShellyDevice
 
+# Real devices use the documented register number minus this as the address
+DEVICE_OFFSET = 30000
+
 
 class RegisterType(Enum):
     """Modbus register data types."""
@@ -66,34 +69,54 @@ class RegisterMap:
         self._data = data
 
     def read_registers(self, address: int, count: int) -> list[int]:
-        """Read Modbus registers.
+        """Read Modbus registers; unknown registers read as 0.
 
         Args:
-            address: Starting register address.
+            address: First register: the documented number (31013), or that
+                minus 30000 for the layout of a real device (1013).
             count: Number of registers to read.
 
         Returns:
             List of register values (16-bit integers).
         """
-        result: list[int] = []
-        current_addr = address
+        image = self._image() if address >= DEVICE_OFFSET else self._device_image()
+        return [image.get(a, 0) for a in range(address, address + count)]
 
-        while len(result) < count:
-            if current_addr in self._registers:
-                reg_def = self._registers[current_addr]
-                if reg_def.getter:
-                    values = reg_def.getter(self)
-                    result.extend(values)
-                    current_addr += reg_def.size
-                else:
-                    result.append(0)
-                    current_addr += 1
-            else:
-                # Unknown register - return 0
-                result.append(0)
-                current_addr += 1
+    def _image(self) -> dict[int, int]:
+        """Return all registers at their documented number, high word first."""
+        return {
+            address + i: value
+            for address, definition in self._registers.items()
+            if definition.getter
+            for i, value in enumerate(definition.getter(self))
+        }
 
-        return result[:count]
+    def _device_image(self) -> dict[int, int]:
+        """Return all registers the way a real Shelly Pro 3EM puts them on the wire.
+
+        The address is the documented number minus 30000 and 32-bit values have
+        the low word first.
+        """
+        image: dict[int, int] = {}
+        for address, definition in self._registers.items():
+            if not definition.getter:
+                continue
+            values = definition.getter(self)
+            if definition.register_type in (RegisterType.FLOAT, RegisterType.UINT32):
+                values = values[::-1]
+            for i, value in enumerate(values):
+                image[address - DEVICE_OFFSET + i] = value
+
+        # Documented as 6 registers of text; the emulator's own range has bytes
+        for first, text, size in (
+            (0, self._device.mac_address, 6),
+            (16, self._device.device_name, 32),
+        ):
+            raw = text.encode("utf-8")[: size * 2].ljust(size * 2, b"\x00")
+            image |= {
+                first + i: v for i, (v,) in enumerate(struct.iter_unpack(">H", raw))
+            }
+        return image
 
     def _build_device_info_registers(self) -> None:
         """Build device info registers (30000-30099)."""
