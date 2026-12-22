@@ -5,6 +5,8 @@ import signal
 import sys
 import time
 
+import yaml
+
 from .config import get_logger, load_config, setup_logging
 from .emulator import DataManager, ShellyDevice
 from .servers import HTTPServer, MDNSServer, ModbusServer, UDPServer
@@ -14,6 +16,8 @@ logger = get_logger(__name__)
 
 class ShellyEmulator:
     """Main emulator class that coordinates all components."""
+
+    CHECK_INTERVAL = 60.0  # Seconds between checks that all servers run
 
     def __init__(self, config_path: str | None = None, verbose: bool = False):
         """Initialize the emulator.
@@ -80,6 +84,7 @@ class ShellyEmulator:
                 model=self._device.model,
                 firmware_version=self._device.firmware_version,
                 fw_id=self._device.fw_id,
+                device_id=self._device.device_id,
             )
 
         self._running = False
@@ -95,24 +100,23 @@ class ShellyEmulator:
             device_name=self._device.device_name,
         )
 
-        # Start data manager
         self._data_manager.start()
-
-        # Start servers
-        if self._modbus_server:
-            self._modbus_server.start()
-
-        if self._udp_server:
-            self._udp_server.start()
-
-        if self._http_server:
-            self._http_server.start()
-
+        self._start_servers()
         if self._mdns_server:
             self._mdns_server.start()
 
         self._running = True
-        logger.info("Emulator started successfully")
+        logger.info("Emulator started")
+
+    def _start_servers(self) -> None:
+        """Start the servers that are not running.
+
+        Also called periodically: a port that was in use at boot may be free now,
+        and a server that ended must not stay down until someone notices.
+        """
+        for server in (self._modbus_server, self._udp_server, self._http_server):
+            if server:
+                server.start()
 
     def stop(self) -> None:
         """Stop the emulator."""
@@ -145,8 +149,13 @@ class ShellyEmulator:
         self.start()
 
         try:
+            next_check = time.monotonic() + self.CHECK_INTERVAL
             while self._running:
                 time.sleep(1)
+                if time.monotonic() >= next_check:
+                    self._data_manager.start()
+                    self._start_servers()
+                    next_check = time.monotonic() + self.CHECK_INTERVAL
         except KeyboardInterrupt:
             logger.info("Interrupted by user")
         finally:
@@ -179,7 +188,11 @@ def main() -> int:
     args = parser.parse_args()
 
     # Create and run emulator
-    emulator = ShellyEmulator(config_path=args.config, verbose=args.verbose)
+    try:
+        emulator = ShellyEmulator(config_path=args.config, verbose=args.verbose)
+    except (OSError, ValueError, yaml.YAMLError) as e:
+        logger.error("Could not load the configuration", error=str(e))
+        return 1
 
     # Setup signal handlers
     def signal_handler(signum, frame):

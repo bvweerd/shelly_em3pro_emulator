@@ -1,5 +1,6 @@
 """Shelly device definition and properties."""
 
+import re
 import time
 from dataclasses import dataclass
 
@@ -22,7 +23,7 @@ class ShellyDevice:
         """Validate and normalize MAC address."""
         # Normalize MAC address format
         mac = self.mac_address.replace(":", "").replace("-", "").upper()
-        if len(mac) != 12:
+        if not re.fullmatch("[0-9A-F]{12}", mac):
             raise ValueError(f"Invalid MAC address: {self.mac_address}")
         self.mac_address = mac
 

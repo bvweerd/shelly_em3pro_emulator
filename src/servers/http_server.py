@@ -8,12 +8,14 @@ import asyncio
 import json
 import threading
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urlsplit
 
 import uvicorn
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from ..config import get_logger
@@ -22,13 +24,7 @@ from ..emulator.data_manager import build_em_status
 
 logger = get_logger(__name__)
 
-
-# Pydantic models for JSON-RPC 2.0
-class JsonRpcRequest(BaseModel):
-    jsonrpc: str = "2.0"
-    method: str
-    params: dict[str, Any] | None = None
-    id: int | None = None
+METHOD_NOT_FOUND = -32601
 
 
 class JsonRpcResponse(BaseModel):
@@ -38,16 +34,41 @@ class JsonRpcResponse(BaseModel):
     id: int | None = None
 
 
-class JsonRpcError(BaseModel):
-    code: int
-    message: str
-    data: Any | None = None
+class RpcError(Exception):
+    """An error that a Shelly device would answer with."""
+
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def em_id(params: dict[str, Any]) -> int:
+    """Return the requested component ID; the device only has component 0."""
+    requested = params.get("id", 0)
+    if requested != 0:
+        raise RpcError(-105, f"Argument 'id', value {requested!r} not found!")
+    return 0
+
+
+def is_foreign_origin(websocket: WebSocket) -> bool:
+    """Whether a browser opened this connection from another site.
+
+    Browsers do not apply the same-origin policy to WebSockets, so any web page
+    could otherwise read the meter. Other clients send no Origin header.
+    """
+    origin = websocket.headers.get("origin")
+    return origin is not None and urlsplit(origin).netloc != websocket.headers.get(
+        "host"
+    )
 
 
 class HTTPServer:
     """Shelly Gen2 HTTP API Server with WebSocket support."""
 
     SHELLY_PUSH_INTERVAL = 1  # Seconds between checking for data to push
+    MAX_REQUEST_SIZE = 64 * 1024
+    MAX_CONNECTIONS = 64
 
     def __init__(
         self, device: ShellyDevice, data_manager: DataManager, host: str, port: int
@@ -61,7 +82,6 @@ class HTTPServer:
         # Map WebSocket -> client source ID for proper dst in notifications
         self.websocket_clients: dict[WebSocket, str] = {}
 
-        self._last_pushed_status: dict | None = None
         self._push_task_stop_event = asyncio.Event()
         self._push_task: asyncio.Task | None = None
 
@@ -71,7 +91,29 @@ class HTTPServer:
             yield
             await self._stop_push_task()
 
-        self.app_instance = FastAPI(title="Shelly Pro 3EM Emulator", lifespan=lifespan)
+        self._methods: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+            "Shelly.ListMethods": lambda params: {"methods": list(self._methods)},
+            "Shelly.GetDeviceInfo": lambda params: self._get_device_info(),
+            "Shelly.GetStatus": lambda params: self._get_full_status(),
+            "Shelly.GetConfig": lambda params: self._get_full_config(),
+            "Shelly.GetComponents": self._get_components,
+            "EM.GetStatus": lambda params: self._get_em_status(em_id(params)),
+            "EM.GetConfig": lambda params: self._get_em_config(em_id(params)),
+            "EM.GetCTTypes": lambda params: self._get_ct_types(),
+            "EMData.GetStatus": lambda params: self._get_emdata_status(em_id(params)),
+            # The Pro 3EM of this firmware has no scripts, but clients ask
+            "Script.List": lambda params: {"scripts": []},
+            "Script.GetCode": lambda params: {"data": ""},
+        }
+
+        # No interactive docs: a real device has none either
+        self.app_instance = FastAPI(
+            title="Shelly Pro 3EM Emulator",
+            lifespan=lifespan,
+            docs_url=None,
+            redoc_url=None,
+            openapi_url=None,
+        )
         self._setup_websocket()  # WebSocket must be registered before HTTP routes
         self._setup_routes()
 
@@ -229,30 +271,6 @@ class HTTPServer:
             "total": total,
         }
 
-    def _compare_status_dicts(self, old_status: dict, new_status: dict) -> bool:
-        """Compare two status dictionaries for significant changes.
-
-        Ignores dynamic fields like 'time', 'unixtime', 'uptime'.
-        """
-        if not old_status or not new_status:
-            return True
-
-        # Fields to ignore for comparison (they change constantly)
-        ignore_fields = ["time", "unixtime", "uptime"]
-
-        def clean_status(status_dict: dict) -> dict:
-            # Create a deep copy to avoid modifying original dictionaries
-            cleaned: dict = json.loads(json.dumps(status_dict))
-            if "sys" in cleaned:
-                for field in ignore_fields:
-                    cleaned["sys"].pop(field, None)
-            return cleaned
-
-        cleaned_old = clean_status(old_status)
-        cleaned_new = clean_status(new_status)
-
-        return cleaned_old != cleaned_new
-
     def _build_notify_status(self, full: bool = False, dst: str = "user_1") -> dict:
         """Build a NotifyStatus or NotifyFullStatus notification.
 
@@ -352,61 +370,40 @@ class HTTPServer:
     def _setup_routes(self):
         """Setup HTTP routes for Gen2 API."""
 
-        # Gen2 /shelly endpoint - device identification
         @self.app_instance.get("/shelly")
-        async def get_shelly():
-            """Device identification endpoint (equivalent to Shelly.GetDeviceInfo)."""
+        async def get_shelly() -> dict:
+            """Device identification (equivalent to Shelly.GetDeviceInfo)."""
             return self._get_device_info()
 
-        # Gen2 JSON-RPC endpoint
         @self.app_instance.post("/rpc")
-        async def rpc_post(request: JsonRpcRequest) -> JsonRpcResponse:
-            """JSON-RPC 2.0 endpoint for all RPC methods."""
-            return await self._handle_rpc(request.method, request.params, request.id)
+        async def rpc_post(request: Request) -> JSONResponse:
+            """RPC frame endpoint for all methods."""
+            body = b""
+            async for chunk in request.stream():
+                body += chunk
+                if len(body) > self.MAX_REQUEST_SIZE:
+                    return JSONResponse(
+                        {"code": 413, "message": "Request too large"}, 413
+                    )
+            return JSONResponse(await self._handle_frame(body))
 
-        # Gen2 HTTP RPC shortcuts: /rpc/MethodName
-        @self.app_instance.get("/rpc/Shelly.GetDeviceInfo")
-        async def rpc_get_device_info():
-            return self._get_device_info()
-
-        @self.app_instance.get("/rpc/Shelly.GetStatus")
-        async def rpc_get_status():
-            return self._get_full_status()
-
-        @self.app_instance.get("/rpc/Shelly.GetConfig")
-        async def rpc_get_config():
-            return self._get_full_config()
-
-        @self.app_instance.get("/rpc/EM.GetStatus")
-        async def rpc_em_get_status(id: int = 0) -> dict:
-            return self._get_em_status(id)
-
-        @self.app_instance.get("/rpc/EM.GetConfig")
-        async def rpc_em_get_config(id: int = 0) -> dict:
-            return self._get_em_config(id)
-
-        @self.app_instance.get("/rpc/EMData.GetStatus")
-        async def rpc_emdata_get_status(id: int = 0) -> dict:
-            return self._get_emdata_status(id)
-
-        @self.app_instance.get("/rpc/Shelly.ListMethods")
-        async def rpc_list_methods():
-            return {
-                "methods": [
-                    "Shelly.ListMethods",
-                    "Shelly.GetDeviceInfo",
-                    "Shelly.GetStatus",
-                    "Shelly.GetConfig",
-                    "EM.GetStatus",
-                    "EM.GetConfig",
-                    "EM.GetCTTypes",
-                    "EMData.GetStatus",
-                ]
-            }
-
-        @self.app_instance.get("/rpc/EM.GetCTTypes")
-        async def rpc_em_get_ct_types():
-            return self._get_ct_types()
+        @self.app_instance.get("/rpc/{method}")
+        async def rpc_get(method: str, request: Request) -> JSONResponse:
+            """Method call with query parameters; returns the bare result."""
+            params: dict[str, Any] = {}
+            for name, value in request.query_params.items():
+                try:
+                    params[name] = json.loads(value)
+                except (ValueError, RecursionError):
+                    params[name] = value
+            response = await self._handle_rpc(method, params, None)
+            if response.error is None:
+                return JSONResponse(response.result)
+            if response.error["code"] == METHOD_NOT_FOUND:
+                return JSONResponse(
+                    {"code": 404, "message": f"No handler for {method}"}, 404
+                )
+            return JSONResponse(response.error, 500)
 
     def _setup_websocket(self):
         """Setup WebSocket endpoint for Gen2 RPC."""
@@ -414,149 +411,90 @@ class HTTPServer:
         @self.app_instance.websocket("/rpc")
         async def websocket_rpc(websocket: WebSocket) -> None:
             """WebSocket endpoint for JSON-RPC communication (required by Home Assistant)."""
+            if is_foreign_origin(websocket):
+                logger.warning("Refused a WebSocket from another web site")
+                await websocket.close(code=1008)
+                return
             await websocket.accept()
-            # Default client source until we receive their first message with src
-            client_src = "user_1"
-            self.websocket_clients[websocket] = client_src
+            # Default destination until the client sends its own src
+            self.websocket_clients[websocket] = "user_1"
             logger.info(
-                f"WebSocket client connected from {websocket.client} - total clients: {len(self.websocket_clients)}"
+                "WebSocket client connected",
+                client=str(websocket.client),
+                total=len(self.websocket_clients),
             )
 
-            # Send NotifyFullStatus immediately upon connection
-            # This is required by Home Assistant Shelly integration
             try:
-                initial_status = self._build_notify_status(full=True, dst=client_src)
-                initial_status_json = json.dumps(initial_status)
-                logger.debug(
-                    f"Sending NotifyFullStatus to new client: {initial_status_json[:200]}..."
-                )
-                await websocket.send_text(initial_status_json)
-                logger.debug(f"Sent NotifyFullStatus to new client {websocket.client}")
-            except Exception as e:
-                logger.warning(
-                    f"Failed to send initial status to {websocket.client}: {e}"
-                )
+                # The Home Assistant Shelly integration waits for this
+                initial_status = self._build_notify_status(full=True)
+                await websocket.send_text(json.dumps(initial_status))
 
-            try:
                 while True:
-                    # Receive RPC request
                     data = await websocket.receive_text()
-                    logger.info(f"WebSocket received: {data[:200]}")
-
-                    try:
-                        request = json.loads(data)
-                        method = request.get("method", "")
-                        params = request.get("params")
-                        request_id = request.get("id")
-                        # Track client's src for use in dst field of responses/notifications
-                        if "src" in request:
-                            client_src = request["src"]
-                            self.websocket_clients[websocket] = client_src
-
-                        # Handle the RPC request
-                        rpc_response = await self._handle_rpc(
-                            method, params, request_id
-                        )
-
-                        # Build Shelly-format response (not JSON-RPC format)
-                        # aioshelly expects: {"id": N, "src": "device", "dst": "client", "result": {...}}
-                        response = {
-                            "id": request_id,
-                            "src": self.device.device_id,
-                            "dst": client_src,
-                        }
-                        if rpc_response.error:
-                            response["error"] = rpc_response.error
-                        else:
-                            response["result"] = rpc_response.result
-
-                        response_json = json.dumps(response)
-                        await websocket.send_text(response_json)
-                        logger.debug(f"WebSocket sent: {response_json}")
-
-                    except json.JSONDecodeError:
-                        error_response = {
-                            "id": None,
-                            "src": self.device.device_id,
-                            "error": {"code": -32700, "message": "Parse error"},
-                        }
-                        await websocket.send_text(json.dumps(error_response))
+                    logger.debug("WebSocket received", data=repr(data[:200]))
+                    response = await self._handle_frame(data)
+                    if "dst" in response:
+                        self.websocket_clients[websocket] = response["dst"]
+                    await websocket.send_text(json.dumps(response))
 
             except WebSocketDisconnect:
-                logger.info(f"WebSocket client disconnected from {websocket.client}")
+                logger.info(
+                    "WebSocket client disconnected", client=str(websocket.client)
+                )
             except Exception:
                 logger.exception("WebSocket error")
             finally:
-                if websocket in self.websocket_clients:
-                    del self.websocket_clients[websocket]
-                    logger.info(
-                        f"WebSocket client removed, remaining: {len(self.websocket_clients)}"
-                    )
+                self.websocket_clients.pop(websocket, None)
+
+    async def _handle_frame(self, data: str | bytes) -> dict[str, Any]:
+        """Handle an RPC request frame and return the response frame.
+
+        Format: {"id": N, "src": "device", "dst": "client", "result": {...}}
+        """
+        frame: dict[str, Any] = {"id": None, "src": self.device.device_id}
+        try:
+            request = json.loads(data)
+        except (ValueError, RecursionError):
+            return frame | {"error": {"code": -32700, "message": "Parse error"}}
+
+        method = request.get("method") if isinstance(request, dict) else None
+        params = request.get("params") or {} if isinstance(request, dict) else {}
+        if not isinstance(method, str) or not isinstance(params, dict):
+            return frame | {"error": {"code": -32600, "message": "Invalid request"}}
+
+        frame["id"] = request.get("id")
+        if isinstance(request.get("src"), str):
+            frame["dst"] = request["src"][:64]
+        response = await self._handle_rpc(method, params, None)
+        if response.error:
+            return frame | {"error": response.error}
+        return frame | {"result": response.result}
 
     async def _handle_rpc(
         self, method: str, params: dict | None, request_id: int | None
     ) -> JsonRpcResponse:
         """Handle JSON-RPC request."""
-        try:
-            em_id = params.get("id", 0) if params else 0
-
-            if method == "Shelly.ListMethods":
-                result: dict[str, Any] = {
-                    "methods": [
-                        "Shelly.ListMethods",
-                        "Shelly.GetDeviceInfo",
-                        "Shelly.GetStatus",
-                        "Shelly.GetConfig",
-                        "Shelly.GetComponents",
-                        "EM.GetStatus",
-                        "EM.GetConfig",
-                        "EM.GetCTTypes",
-                        "EMData.GetStatus",
-                        "Script.List",
-                        "Script.GetCode",
-                    ]
-                }
-            elif method == "Shelly.GetDeviceInfo":
-                result = self._get_device_info()
-            elif method == "Shelly.GetStatus":
-                result = self._get_full_status()
-            elif method == "Shelly.GetConfig":
-                result = self._get_full_config()
-            elif method == "EM.GetStatus":
-                result = self._get_em_status(em_id)
-            elif method == "EM.GetConfig":
-                result = self._get_em_config(em_id)
-            elif method == "EM.GetCTTypes":
-                result = self._get_ct_types()
-            elif method == "EMData.GetStatus":
-                result = self._get_emdata_status(em_id)
-            elif method == "Shelly.GetComponents":
-                result = self._get_components(params)
-            elif method == "Script.GetCode":
-                # Pro 3EM doesn't support scripts, return empty
-                result = {"data": ""}
-            elif method == "Script.List":
-                # Pro 3EM doesn't support scripts
-                result = {"scripts": []}
-            else:
-                return JsonRpcResponse(
-                    error={"code": -32601, "message": "Method not found"},
-                    id=request_id,
-                )
-
-            return JsonRpcResponse(result=result, id=request_id)
-
-        except Exception as e:
-            logger.exception(f"RPC method {method} failed")
+        handler = self._methods.get(method)
+        if handler is None:
             return JsonRpcResponse(
-                error={"code": -32000, "message": f"Internal error: {e}"},
+                error={"code": METHOD_NOT_FOUND, "message": "Method not found"},
                 id=request_id,
+            )
+        try:
+            return JsonRpcResponse(result=handler(params or {}), id=request_id)
+        except RpcError as e:
+            return JsonRpcResponse(
+                error={"code": e.code, "message": e.message}, id=request_id
+            )
+        except Exception:
+            logger.exception("RPC method failed", method=method)
+            return JsonRpcResponse(
+                error={"code": -32000, "message": "Internal error"}, id=request_id
             )
 
     def start(self):
-        """Start the HTTP server."""
+        """Start the HTTP server, or restart it if it has ended."""
         if self.server_thread and self.server_thread.is_alive():
-            logger.info("HTTP server is already running.")
             return
 
         config = uvicorn.Config(
@@ -564,37 +502,33 @@ class HTTPServer:
             host=self.host,
             port=self.port,
             log_level="warning",
+            access_log=False,
+            ws_max_size=self.MAX_REQUEST_SIZE,
+            limit_concurrency=self.MAX_CONNECTIONS,
+            timeout_graceful_shutdown=2,
         )
+        server = uvicorn.Server(config)
+        self.uvicorn_server = server
 
-        class ThreadedServer(uvicorn.Server):
-            def install_signal_handlers(self):
-                pass  # Handled by the main process
-
-        self.uvicorn_server = ThreadedServer(config=config)
-
-        def run_server_in_thread():
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
+        def serve() -> None:
             try:
-                loop.run_until_complete(self.uvicorn_server.serve())
-            finally:
-                loop.close()
+                asyncio.run(server.serve())
+            except SystemExit:  # uvicorn exits when it cannot bind
+                logger.error("HTTP server could not start", port=self.port)
+            except Exception as e:
+                logger.error("HTTP server error", port=self.port, error=str(e))
 
-        self.server_thread = threading.Thread(
-            target=run_server_in_thread, daemon=True, name="run_server_in_thread"
-        )
+        self.server_thread = threading.Thread(target=serve, daemon=True, name="http")
         self.server_thread.start()
-        logger.info(f"HTTP server started on http://{self.host}:{self.port}")
+        logger.info("HTTP server starting", host=self.host, port=self.port)
 
     def stop(self):
         """Stop the HTTP server."""
         if self.server_thread and self.server_thread.is_alive():
-            logger.info("Stopping HTTP server")
-            if self.uvicorn_server:
-                self.uvicorn_server.should_exit = True
-            self.server_thread.join(timeout=10)  # Wait for thread to finish
+            self.uvicorn_server.should_exit = True
+            self.server_thread.join(timeout=5)
             if self.server_thread.is_alive():
                 logger.warning("HTTP server thread did not terminate gracefully.")
-            self.server_thread = None
-            self.uvicorn_server = None
+        self.server_thread = None
+        self.uvicorn_server = None
         logger.info("HTTP server stopped.")

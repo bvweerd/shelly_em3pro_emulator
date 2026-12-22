@@ -310,3 +310,33 @@ class TestMain:
             signal_nums = [call[0][0] for call in calls]
             assert signal.SIGINT in signal_nums
             assert signal.SIGTERM in signal_nums
+
+    @patch("sys.argv", ["main.py", "-c", "broken.yaml"])
+    @pytest.mark.parametrize("content", ["a: [", "shelly:\n  mac_address: 'no mac'\n"])
+    def test_main_invalid_config(self, content, tmp_path, monkeypatch):
+        """A broken configuration gives an exit code, not a traceback."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "broken.yaml").write_text(content)
+        assert main() == 1
+
+
+@patch("src.main.load_config")
+@patch("src.main.setup_logging")
+@patch("src.main.DataManager")
+def test_run_restarts_ended_servers(
+    mock_dm_class, mock_logging, mock_load_config, mock_settings, monkeypatch
+):
+    """The run loop starts what is not running, also after the first start."""
+    mock_load_config.return_value = mock_settings
+    emulator = ShellyEmulator()
+    emulator.CHECK_INTERVAL = 0
+    emulator._udp_server = MagicMock()
+    ticks = iter([None, None])
+
+    def sleep(seconds):
+        if next(ticks, "end") == "end":
+            emulator._running = False
+
+    monkeypatch.setattr("src.main.time.sleep", sleep)
+    emulator.run()
+    assert emulator._udp_server.start.call_count >= 3
