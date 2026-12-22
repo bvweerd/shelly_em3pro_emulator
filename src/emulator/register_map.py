@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from .data_manager import MeterData
+from .meter_data import MeterData
 from .shelly_device import ShellyDevice
 
 # Real devices use the documented register number minus this as the address

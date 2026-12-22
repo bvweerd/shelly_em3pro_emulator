@@ -20,7 +20,7 @@ from pydantic import BaseModel
 
 from ..config import get_logger
 from ..emulator import DataManager, ShellyDevice
-from ..emulator.data_manager import build_em_status
+from ..emulator.meter_data import build_em_status
 
 logger = get_logger(__name__)
 
