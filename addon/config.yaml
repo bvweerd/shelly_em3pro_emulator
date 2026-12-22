@@ -12,6 +12,7 @@ image: "ghcr.io/bvweerd/shelly_em3pro_emulator-addon"
 options:
   log_level: "info"
   poll_interval: 1
+  max_data_age: 60
   device_name: "Shelly Pro 3EM Emulator"
   mac_address: ""
   auto_discover: true
@@ -22,6 +23,7 @@ options:
   mdns_enabled: true
   mdns_host: ""
   single_phase_power: ""
+  single_phase_power_returned: ""
   phase_a_power: ""
   phase_a_power_returned: ""
   phase_a_current: ""
@@ -38,6 +40,7 @@ options:
 schema:
   log_level: "list(debug|info|warning|error)"
   poll_interval: int
+  max_data_age: "int(10,600)?"
   device_name: str?
   mac_address: str?
   auto_discover: bool
@@ -48,6 +51,7 @@ schema:
   mdns_enabled: bool
   mdns_host: str?
   single_phase_power: str?
+  single_phase_power_returned: str?
   phase_a_power: str?
   phase_a_power_returned: str?
   phase_a_current: str?

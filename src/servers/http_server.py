@@ -88,39 +88,22 @@ class HTTPServer:
 
     def _get_emdata_status(self, em_id: int = 0) -> dict:
         """Get EMData component status (Gen2 EMData.GetStatus)."""
-        meter_data = self.data_manager.get_data()
-        no_data = not meter_data or not meter_data.is_valid or meter_data.is_stale
+        data = self.data_manager.get_data()
+
+        def energy(value: float | None) -> float | None:
+            # Not 0: a counter that drops is booked as a meter reset.
+            return round(value, 2) if data.is_usable and value is not None else None
 
         return {
             "id": em_id,
-            "a_total_act_energy": (
-                round(meter_data.phase_a.energy_total, 2) if not no_data else 0.0
-            ),
-            "a_total_act_ret_energy": (
-                round(meter_data.phase_a.energy_returned_total, 2)
-                if not no_data
-                else 0.0
-            ),
-            "b_total_act_energy": (
-                round(meter_data.phase_b.energy_total, 2) if not no_data else 0.0
-            ),
-            "b_total_act_ret_energy": (
-                round(meter_data.phase_b.energy_returned_total, 2)
-                if not no_data
-                else 0.0
-            ),
-            "c_total_act_energy": (
-                round(meter_data.phase_c.energy_total, 2) if not no_data else 0.0
-            ),
-            "c_total_act_ret_energy": (
-                round(meter_data.phase_c.energy_returned_total, 2)
-                if not no_data
-                else 0.0
-            ),
-            "total_act": round(meter_data.total_energy, 2) if not no_data else 0.0,
-            "total_act_ret": (
-                round(meter_data.total_energy_returned, 2) if not no_data else 0.0
-            ),
+            "a_total_act_energy": energy(data.phase_a.energy_total),
+            "a_total_act_ret_energy": energy(data.phase_a.energy_returned_total),
+            "b_total_act_energy": energy(data.phase_b.energy_total),
+            "b_total_act_ret_energy": energy(data.phase_b.energy_returned_total),
+            "c_total_act_energy": energy(data.phase_c.energy_total),
+            "c_total_act_ret_energy": energy(data.phase_c.energy_returned_total),
+            "total_act": energy(data.total_energy),
+            "total_act_ret": energy(data.total_energy_returned),
         }
 
     def _get_sys_status(self) -> dict:

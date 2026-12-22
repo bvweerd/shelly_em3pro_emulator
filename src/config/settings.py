@@ -9,6 +9,10 @@ from pathlib import Path
 
 import yaml
 
+from .logger import get_logger
+
+logger = get_logger(__name__)
+
 
 @dataclass
 class ShellyConfig:
@@ -75,6 +79,8 @@ class HomeAssistantConfig:
     verify_ssl: bool = True
     poll_interval: float = 2.0
     timeout: float = 10.0
+    # Seconds after which a reading is no longer served as current
+    max_data_age: float = 60.0
 
 
 @dataclass
@@ -143,21 +149,28 @@ class DSMRConfig:
         phase_dict = self._get_active_three_phase()
 
         if phase_dict and phase in phase_dict:
-            phase_data = phase_dict[phase]
+            phase_data = phase_dict[phase] or {}
             return PhaseConfig(
-                voltage=phase_data.get("voltage", ""),
-                current=phase_data.get("current", ""),
-                power=phase_data.get("power", ""),
-                power_returned=phase_data.get("power_returned", ""),
+                voltage=phase_data.get("voltage") or "",
+                current=phase_data.get("current") or "",
+                power=phase_data.get("power") or "",
+                power_returned=phase_data.get("power_returned") or "",
             )
         return PhaseConfig()
 
     def get_single_phase_power(self) -> str:
         """Get single phase power entity."""
-        single = self._get_active_single_phase()
-        if single:
-            return str(single.get("power", ""))
-        return ""
+        return self.get_single_phase_config().power
+
+    def get_single_phase_config(self) -> PhaseConfig:
+        """Get the single phase entities (net power, or consumption and return)."""
+        single = self._get_active_single_phase() or {}
+        return PhaseConfig(
+            voltage=single.get("voltage") or "",
+            current=single.get("current") or "",
+            power=single.get("power") or "",
+            power_returned=single.get("power_returned") or "",
+        )
 
     def get_totals(self) -> TotalsConfig:
         """Get energy totals configuration."""
@@ -249,6 +262,7 @@ def load_addon_config() -> "Settings":
     settings.homeassistant.url = "http://supervisor/core"
     settings.homeassistant.token = os.environ["SUPERVISOR_TOKEN"]
     settings.homeassistant.poll_interval = float(options.get("poll_interval", 1))
+    settings.homeassistant.max_data_age = float(options.get("max_data_age") or 60)
     settings.logging.level = str(options.get("log_level", "info")).upper()
 
     # Device identity
@@ -281,7 +295,10 @@ def load_addon_config() -> "Settings":
     # Manual single-phase override
     single_phase_power = options.get("single_phase_power", "")
     if single_phase_power:
-        settings.dsmr.single_phase = {"power": single_phase_power}
+        settings.dsmr.single_phase = {
+            "power": single_phase_power,
+            "power_returned": options.get("single_phase_power_returned", ""),
+        }
 
     # Manual three-phase override
     three_phase: dict = {}
@@ -348,7 +365,7 @@ def load_config(config_path: str | None = None) -> Settings:
                 break
 
     if not path.exists():
-        # Return defaults
+        logger.warning("No configuration file found, using defaults", path=str(path))
         return Settings()
 
     with open(path) as f:
@@ -362,7 +379,7 @@ def _parse_config(data: dict) -> Settings:
     settings = Settings()
 
     # Parse shelly config
-    if "shelly" in data:
+    if data.get("shelly"):
         shelly_data = data["shelly"]
         settings.shelly = ShellyConfig(
             device_id=shelly_data.get("device_id", settings.shelly.device_id),
@@ -371,10 +388,10 @@ def _parse_config(data: dict) -> Settings:
         )
 
     # Parse servers config
-    if "servers" in data:
+    if data.get("servers"):
         servers_data = data["servers"]
 
-        if "modbus" in servers_data:
+        if servers_data.get("modbus"):
             mb_data = servers_data["modbus"]
             settings.servers.modbus = ModbusServerConfig(
                 enabled=mb_data.get("enabled", True),
@@ -383,15 +400,15 @@ def _parse_config(data: dict) -> Settings:
                 unit_id=mb_data.get("unit_id", 1),
             )
 
-        if "udp" in servers_data:
+        if servers_data.get("udp"):
             udp_data = servers_data["udp"]
             settings.servers.udp = UDPServerConfig(
                 enabled=udp_data.get("enabled", True),
                 host=udp_data.get("host", "0.0.0.0"),
-                ports=udp_data.get("ports", [1010, 2220]),
+                ports=udp_data.get("ports") or [1010, 2220, 22222],
             )
 
-        if "http" in servers_data:
+        if servers_data.get("http"):
             http_data = servers_data["http"]
             settings.servers.http = HTTPServerConfig(
                 enabled=http_data.get("enabled", settings.servers.http.enabled),
@@ -399,7 +416,7 @@ def _parse_config(data: dict) -> Settings:
                 port=http_data.get("port", settings.servers.http.port),
             )
 
-        if "mdns" in servers_data:
+        if servers_data.get("mdns"):
             mdns_data = servers_data["mdns"]
             settings.servers.mdns = MDNSServerConfig(
                 enabled=mdns_data.get("enabled", settings.servers.mdns.enabled),
@@ -407,7 +424,7 @@ def _parse_config(data: dict) -> Settings:
             )
 
     # Parse Home Assistant config
-    if "homeassistant" in data:
+    if data.get("homeassistant"):
         ha_data = data["homeassistant"]
         settings.homeassistant = HomeAssistantConfig(
             url=ha_data.get("url", "http://localhost:8123"),
@@ -416,12 +433,13 @@ def _parse_config(data: dict) -> Settings:
             verify_ssl=ha_data.get("verify_ssl", True),
             poll_interval=ha_data.get("poll_interval", 2.0),
             timeout=ha_data.get("timeout", 10.0),
+            max_data_age=float(ha_data.get("max_data_age", 60.0)),
         )
 
     # Parse DSMR config
-    if "dsmr" in data:
+    if data.get("dsmr"):
         dsmr_data = data["dsmr"]
-        totals_data = dsmr_data.get("totals", {})
+        totals_data = dsmr_data.get("totals") or {}
 
         settings.dsmr = DSMRConfig(
             auto_discover=dsmr_data.get("auto_discover", True),
@@ -446,7 +464,7 @@ def _parse_config(data: dict) -> Settings:
         )
 
     # Parse spoof config
-    if "spoof" in data:
+    if data.get("spoof"):
         spoof_data = data["spoof"]
         settings.spoof = SpoofConfig(
             enable_sensor=spoof_data.get("enable_sensor", ""),
@@ -454,7 +472,7 @@ def _parse_config(data: dict) -> Settings:
         )
 
     # Parse logging config
-    if "logging" in data:
+    if data.get("logging"):
         log_data = data["logging"]
         settings.logging = LoggingConfig(
             level=log_data.get("level", "INFO"),

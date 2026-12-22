@@ -37,6 +37,10 @@ def setup_logging(level: str = "INFO", log_format: str | None = None) -> None:
             stream=sys.stdout,
         )
 
+    # httpx logs every request at INFO, which is several lines per second here.
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(max(numeric_level, logging.WARNING))
+
     # Configure structlog
     structlog.configure(
         processors=[

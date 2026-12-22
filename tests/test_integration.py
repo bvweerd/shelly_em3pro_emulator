@@ -15,6 +15,7 @@ from src.config.settings import (
     UDPServerConfig,
 )
 from src.emulator import DataManager, MeterData, PhaseData, ShellyDevice
+from src.emulator.data_manager import MeterReadError
 from src.servers import ModbusServer, UDPServer
 
 from .conftest import registers_to_float
@@ -260,7 +261,7 @@ class TestDataManagerIntegration:
     def test_data_manager_handles_unavailable(
         self, mock_get_value, mock_get_entity, dm_settings
     ):
-        """Test DataManager handles unavailable entities."""
+        """An unavailable phase makes the whole reading unusable, not 0 W."""
         from src.data_sources.homeassistant import EntityValue
 
         voltage_values = {
@@ -281,11 +282,17 @@ class TestDataManagerIntegration:
         )
 
         manager = DataManager(dm_settings)
+        with pytest.raises(MeterReadError, match="sensor.power_l2"):
+            manager._fetch_data()
+
+        assert not manager.get_data().is_usable
+
+        # A missing voltage is normal for DSMR and falls back to 230 V
+        power_values["sensor.power_l2"] = 200.0
         manager._fetch_data()
 
         data = manager.get_data()
-
-        assert data.phase_a.voltage == 230.0
-        assert data.phase_b.voltage == 230.0  # Default
+        assert data.is_usable
         assert data.phase_a.power == 1000.0
-        assert data.phase_b.power == 0.0  # Default
+        assert data.phase_b.power == 200.0
+        assert data.phase_b.voltage == 230.0

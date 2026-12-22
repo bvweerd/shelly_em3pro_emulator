@@ -181,6 +181,16 @@ class UDPServer:
         method = request.get("method", "")
         request_id = request.get("id", 0)
 
+        if (
+            method in ("EM.GetStatus", "EM1.GetStatus")
+            and not self._data_manager.get_data().is_usable
+        ):
+            # Stay silent, like a meter that is offline. Batteries know how to
+            # handle that; an old or zero value they would regulate on, and
+            # Marstek firmware does not handle an error in the response well.
+            logger.debug("No current meter data, not answering", method=method)
+            return None
+
         if method == "EM.GetStatus":
             return self._create_em_response(request_id)
         elif method == "EM1.GetStatus":
@@ -209,11 +219,6 @@ class UDPServer:
         result["b_act_power"] = self._format_power(data.phase_b.active_power)
         result["c_act_power"] = self._format_power(data.phase_c.active_power)
         result["total_act_power"] = self._format_power(data.total_power)
-
-        # Marstek uses errors to detect meter failure and may enter "diagnosing"
-        # mode if it sees power_meter_failure during startup. The old UDP protocol
-        # never included this field, so clear it to preserve that behaviour.
-        result["errors"] = []
 
         return {
             "id": request_id,

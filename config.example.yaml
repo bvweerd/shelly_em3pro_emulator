@@ -37,6 +37,9 @@ homeassistant:
   verify_ssl: true
   # Poll interval in seconds (1s recommended for Marstek)
   poll_interval: 1
+  # When the meter has not reported for this many seconds, the emulator behaves
+  # like a broken meter instead of repeating the old value.
+  max_data_age: 60
   # Timeout for API requests in seconds
   timeout: 10
 
@@ -57,6 +60,7 @@ dsmr:
   # Option 1: Single phase (net power - positive = consumption, negative = production)
   # single_phase:
   #   power: "sensor.electricity_meter_power_consumption"
+  #   power_returned: "sensor.electricity_meter_power_production"  # if separate
 
   # Option 2: Three phase configuration
   # Note: Most Dutch smart meters don't provide voltage readings!
