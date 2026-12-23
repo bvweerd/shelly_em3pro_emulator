@@ -3,13 +3,14 @@
 import time
 from datetime import UTC, datetime
 from email.utils import format_datetime
+from unittest.mock import patch
 
 import httpx
 import pytest
 
 from src.config import Settings, SpoofConfig, TotalsConfig
 from src.config.settings import DSMRConfig, HomeAssistantConfig
-from src.data_sources.dsmr_discovery import DSMRDiscovery
+from src.data_sources.dsmr_discovery import DiscoveredEntities, DSMRDiscovery
 from src.emulator import DataManager, MeterData, PhaseData, ShellyDevice
 from src.emulator.data_manager import MeterReadError
 from src.emulator.meter_data import build_em_status
@@ -378,6 +379,217 @@ class TestDiscoverySelectsTheMeter:
         ]
         matched = discovery._match_entities(ids)
         assert [matched[k] for k in sorted(matched)] == ids
+
+    # Names of the Home Assistant DSMR integration since 2023.6, from its translations
+    @pytest.mark.parametrize(
+        ("used", "returned", "phase_used", "phase_returned", "totals"),
+        [
+            (
+                "energieverbruik",
+                "energieproductie",
+                "energieverbruik_fase_l1",
+                "energieproductie_fase_l1",
+                [
+                    "energieverbruik_totaal",
+                    "energieproductie_totaal",
+                    "energieverbruik_tarief_1",
+                    "energieproductie_tarief_1",
+                ],
+            ),
+            (
+                "consommation_d_electricite",
+                "production_d_electricite",
+                "consommation_electrique_phase_l1",
+                "production_electrique_phase_l1",
+                [
+                    "consommation_d_energie_total",
+                    "production_d_energie_total",
+                    "consommation_d_energie_tarif_1",
+                    "production_d_energie_tarif_1",
+                ],
+            ),
+            (
+                "power_consumption",
+                "power_production",
+                "power_consumption_phase_l1",
+                "power_production_phase_l1",
+                [
+                    "energy_consumption_total",
+                    "energy_production_total",
+                    "energy_consumption_tarif_1",
+                    "energy_production_tarif_1",
+                ],
+            ),
+            # Not of Home Assistant itself, but in use
+            (
+                "verbruikt_vermogen",
+                "geproduceerd_vermogen",
+                "verbruikt_vermogen_fase_l1",
+                "geproduceerd_vermogen_fase_l1",
+                [],
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("device", ["electricity_meter", "elektriciteitsmeter"])
+    @pytest.mark.parametrize("production_first", [False, True])
+    def test_translated_names(
+        self,
+        discovery,
+        used,
+        returned,
+        phase_used,
+        phase_returned,
+        totals,
+        device,
+        production_first,
+    ):
+        expected = {
+            "power_consumption": used,
+            "power_production": returned,
+            "power_consumption_l1": phase_used,
+            "power_production_l1": phase_returned,
+        }
+        if totals:
+            expected |= dict(
+                zip(
+                    (
+                        "energy_consumption_total",
+                        "energy_production_total",
+                        "energy_consumption_tariff_1",
+                        "energy_production_tariff_1",
+                    ),
+                    totals,
+                    strict=True,
+                )
+            )
+        expected = {k: f"sensor.{device}_{v}" for k, v in expected.items()}
+        units = {
+            entity_id: "kWh" if name.startswith("energy") else "kW"
+            for name, entity_id in expected.items()
+        }
+        ids = sorted(
+            units,
+            key=lambda e: ("prod" in e) is not production_first,
+        )
+        assert discovery._match_entities(ids, units) == expected
+
+    @pytest.mark.parametrize(
+        "production",
+        [
+            "sensor.elektriciteitsmeter_geproduceerd_vermogen",
+            "sensor.dsmr_reading_returned_power",
+        ],
+    )
+    def test_production_is_never_taken_for_consumption(self, discovery, production):
+        assert "power_consumption" not in discovery._match_entities([production])
+
+    def test_solar_output_is_not_export(self, discovery):
+        ids = ["sensor.zonnepanelen_energieproductie", "sensor.solar_power_production"]
+        assert discovery._match_entities(ids) == {}
+
+
+class TestFilledInSensorsGoFirst:
+    @pytest.fixture
+    def start(self, ha):
+        """Run discovery on the given entities and return the manager."""
+        patches = []
+
+        def _start(entities, **dsmr):
+            found = DSMRDiscovery("http://ha", "")._match_entities(entities)
+            result = DiscoveredEntities(
+                power_total=found.get("power_consumption", ""),
+                power_returned_total=found.get("power_production", ""),
+            )
+            for name, line in (("phase_a", "l1"), ("phase_b", "l2")):
+                phase = getattr(result, name)
+                phase.power = found.get(f"power_consumption_{line}", "")
+                phase.power_returned = found.get(f"power_production_{line}", "")
+            result.is_three_phase = bool(result.phase_a.power)
+            result.totals.energy_delivered = found.get("energy_consumption_total", "")
+            patcher = patch(
+                "src.emulator.data_manager.discover_dsmr_entities",
+                return_value=result,
+            )
+            patcher.start()
+            patches.append(patcher)
+            manager = make_manager(ha, DSMRConfig(auto_discover=True, **dsmr))
+            manager._run_discovery()
+            return manager
+
+        yield _start
+        for patcher in patches:
+            patcher.stop()
+
+    USED = "sensor.electricity_meter_power_consumption"
+    RETURNED = "sensor.electricity_meter_power_production"
+
+    def test_both_directions(self, ha, start):
+        for entity_id, value in (
+            (self.USED, 100),
+            (self.RETURNED, 0),
+            ("sensor.my_in", 0),
+            ("sensor.my_out", 2500),
+        ):
+            ha.set(entity_id, value)
+        manager = start(
+            [self.USED, self.RETURNED],
+            single_phase={"power": "sensor.my_in", "power_returned": "sensor.my_out"},
+        )
+        assert poll(manager).total_power == -2500
+
+    def test_only_the_return_completes_the_discovery(self, ha, start):
+        ha.set(self.USED, 0)
+        ha.set("sensor.my_out", 2500)
+        manager = start([self.USED], single_phase={"power_returned": "sensor.my_out"})
+        assert poll(manager).total_power == -2500
+
+    def test_a_net_sensor_is_not_combined_with_a_discovered_return(self, ha, start):
+        ha.set("sensor.net", 200)
+        ha.set(self.RETURNED, 500)
+        manager = start(
+            [self.USED, self.RETURNED], single_phase={"power": "sensor.net"}
+        )
+        assert poll(manager).total_power == 200
+
+    def test_total_goes_before_discovered_phases(self, ha, start):
+        ha.set("sensor.net", -700)
+        manager = start(
+            [f"{self.USED}_l1", f"{self.USED}_l2"],
+            single_phase={"power": "sensor.net"},
+        )
+        assert poll(manager).total_power == -700
+
+    def test_one_phase_keeps_the_other_discovered_phases(self, ha, start):
+        ha.set("sensor.my_l1", 300)
+        ha.set(f"{self.USED}_l2", 400)
+        manager = start(
+            [f"{self.USED}_l1", f"{self.USED}_l2"],
+            three_phase={"phase_a": {"power": "sensor.my_l1"}},
+        )
+        assert poll(manager).total_power == 700
+
+    def test_only_a_return_is_no_reading(self, ha, start):
+        """Without consumption, the house would seem to export all the time."""
+        ha.set("sensor.my_out", 2500)
+        manager = start([], single_phase={"power_returned": "sensor.my_out"})
+        assert not poll(manager).is_usable
+
+    def test_energy_total(self, start):
+        manager = start(
+            [self.USED, "sensor.electricity_meter_energy_consumption_total"],
+            totals=TotalsConfig(energy_delivered_tariff_1="sensor.my_tariff"),
+        )
+        totals = manager._settings.dsmr.get_totals()
+        assert totals.energy_delivered == ""
+        assert totals.energy_delivered_tariff_1 == "sensor.my_tariff"
+
+    @pytest.mark.parametrize("with_return", [False, True])
+    def test_missing_return_is_not_called_successful(self, start, with_return):
+        with patch("src.emulator.data_manager.logger") as logger:
+            start([self.USED, self.RETURNED] if with_return else [self.USED])
+        infos = str(logger.info.call_args_list)
+        assert ("completed successfully" in infos) is with_return
+        assert ("incomplete" in str(logger.warning.call_args_list)) is not with_return
 
 
 def test_empty_yaml_sections_are_ignored(tmp_path):

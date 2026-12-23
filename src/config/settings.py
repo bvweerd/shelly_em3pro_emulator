@@ -105,6 +105,24 @@ class TotalsConfig:
     energy_returned_tariff_2: str = ""
 
 
+def _has_power(phase: dict | None) -> bool:
+    """Return True if a power sensor was filled in, in either direction."""
+    return bool(phase and (phase.get("power") or phase.get("power_returned")))
+
+
+def _merge_phase(manual: dict | None, discovered: dict | None) -> dict:
+    """Complete the sensors that were filled in with the discovered ones.
+
+    A power sensor without one for the return may hold the net power, so the
+    discovered return is not added to it: that would count the return twice.
+    """
+    merged = dict(discovered or {})
+    if manual and manual.get("power"):
+        merged.pop("power_returned", None)
+    merged.update({key: value for key, value in (manual or {}).items() if value})
+    return merged
+
+
 @dataclass
 class DSMRConfig:
     """DSMR entity mapping configuration."""
@@ -112,7 +130,7 @@ class DSMRConfig:
     # Auto-discovery is enabled by default
     auto_discover: bool = True
 
-    # Manual configuration (used when auto_discover is False)
+    # Manual configuration; goes before what auto-discovery finds
     single_phase: dict | None = None
     three_phase: dict | None = None
     totals: TotalsConfig = field(default_factory=TotalsConfig)
@@ -143,10 +161,40 @@ class DSMRConfig:
         self._discovered_totals = totals
         self._is_discovered_three_phase = is_three_phase
 
+    def _active_config(self) -> tuple[dict | None, dict | None]:
+        """Return the single-phase and the three-phase entities; one is in use.
+
+        A sensor that was filled in goes before the discovered one. The layout
+        follows the power sensors that were filled in, if there are any.
+        """
+        if not self.auto_discover:
+            if self.three_phase:
+                return None, self.three_phase
+            return self.single_phase, None
+
+        manual = {k: v for k, v in (self.three_phase or {}).items() if v}
+        found = self._discovered_three_phase or {}
+        phases = {
+            name: _merge_phase(manual.get(name), found.get(name))
+            for name in {**found, **manual}
+        }
+        single = _merge_phase(self.single_phase, self._discovered_single_phase)
+
+        if any(map(_has_power, manual.values())) and any(
+            phase.get("power") for phase in phases.values()
+        ):
+            return None, phases
+        if _has_power(self.single_phase) and single.get("power"):
+            return single, None
+        if self._discovered_three_phase is not None and self._is_discovered_three_phase:
+            return None, phases
+        if self._discovered_single_phase:
+            return single, None
+        return None, None
+
     def get_phase_config(self, phase: str) -> PhaseConfig:
         """Get configuration for a specific phase."""
-        # Use discovered config if auto_discover is enabled and we have discovered data
-        phase_dict = self._get_active_three_phase()
+        phase_dict = self._active_config()[1]
 
         if phase_dict and phase in phase_dict:
             phase_data = phase_dict[phase] or {}
@@ -164,7 +212,7 @@ class DSMRConfig:
 
     def get_single_phase_config(self) -> PhaseConfig:
         """Get the single phase entities (net power, or consumption and return)."""
-        single = self._get_active_single_phase() or {}
+        single = self._active_config()[0] or {}
         return PhaseConfig(
             voltage=single.get("voltage") or "",
             current=single.get("current") or "",
@@ -174,28 +222,46 @@ class DSMRConfig:
 
     def get_totals(self) -> TotalsConfig:
         """Get energy totals configuration."""
-        if self.auto_discover and self._discovered_totals:
-            return self._discovered_totals
-        return self.totals
+        found = self._discovered_totals
+        if not self.auto_discover or not found:
+            return self.totals
+        # Per direction: a discovered total must not go before manual tariffs
+        manual = self.totals
+        used = (
+            manual
+            if manual.energy_delivered
+            or manual.energy_delivered_tariff_1
+            or manual.energy_delivered_tariff_2
+            else found
+        )
+        returned = (
+            manual
+            if manual.energy_returned
+            or manual.energy_returned_tariff_1
+            or manual.energy_returned_tariff_2
+            else found
+        )
+        return TotalsConfig(
+            energy_delivered=used.energy_delivered,
+            energy_delivered_tariff_1=used.energy_delivered_tariff_1,
+            energy_delivered_tariff_2=used.energy_delivered_tariff_2,
+            energy_returned=returned.energy_returned,
+            energy_returned_tariff_1=returned.energy_returned_tariff_1,
+            energy_returned_tariff_2=returned.energy_returned_tariff_2,
+        )
 
     def is_three_phase(self) -> bool:
         """Check if three-phase configuration is used."""
-        if self.auto_discover and self._discovered_three_phase is not None:
-            return self._is_discovered_three_phase
+        return self._active_config()[1] is not None
 
-        return self.three_phase is not None and len(self.three_phase) > 0
-
-    def _get_active_three_phase(self) -> dict | None:
-        """Get the active three-phase configuration."""
-        if self.auto_discover and self._discovered_three_phase:
-            return self._discovered_three_phase
-        return self.three_phase
-
-    def _get_active_single_phase(self) -> dict | None:
-        """Get the active single-phase configuration."""
-        if self.auto_discover and self._discovered_single_phase:
-            return self._discovered_single_phase
-        return self.single_phase
+    def power_without_return(self) -> list[str]:
+        """Return the consumption entities that have no entity for the return."""
+        single, phases = self._active_config()
+        return [
+            phase["power"]
+            for phase in ([single] if single else (phases or {}).values())
+            if phase and phase.get("power") and not phase.get("power_returned")
+        ]
 
     def has_any_entity(self) -> bool:
         """Check if any entity is configured (discovered or manual)."""
@@ -293,12 +359,14 @@ def load_addon_config() -> "Settings":
     settings.dsmr.auto_discover = bool(options.get("auto_discover", True))
 
     # Manual single-phase override
-    single_phase_power = options.get("single_phase_power", "")
-    if single_phase_power:
-        settings.dsmr.single_phase = {
-            "power": single_phase_power,
-            "power_returned": options.get("single_phase_power_returned", ""),
-        }
+    single_phase = {
+        "power": options.get("single_phase_power") or "",
+        "power_returned": options.get("single_phase_power_returned") or "",
+    }
+    if single_phase["power"] or (
+        single_phase["power_returned"] and settings.dsmr.auto_discover
+    ):
+        settings.dsmr.single_phase = single_phase
 
     # Manual three-phase override
     three_phase: dict = {}
