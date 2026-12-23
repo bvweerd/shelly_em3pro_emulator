@@ -89,7 +89,7 @@ unavailable, when a value is impossible, or when the meter has not reported for
 | Interface | Without a current reading |
 |---|---|
 | UDP | no answer, like a meter that is offline |
-| HTTP, WebSocket | `null` values with the error `power_meter_failure` |
+| HTTP, WebSocket | `null` measurements with the error `power_meter_failure`; the energy counters keep their last value |
 | Modbus | exception 4 (device failure) for the meter registers |
 
 What a battery does without a meter is up to its firmware; this was not tested on

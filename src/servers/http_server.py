@@ -133,8 +133,10 @@ class HTTPServer:
         data = self.data_manager.get_data()
 
         def energy(value: float | None) -> float | None:
-            # Not 0: a counter that drops is booked as a meter reset.
-            return round(value, 2) if data.is_usable and value is not None else None
+            # A counter keeps its last value while the meter is silent: nothing
+            # regulates on it, 0 would be booked as a meter reset, and Home
+            # Assistant's Shelly integration fails on null.
+            return round(value, 2) if data.is_valid and value is not None else None
 
         return {
             "id": em_id,

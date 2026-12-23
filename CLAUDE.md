@@ -21,7 +21,7 @@ Real batteries act on the output.
 
 - Never serve an old, partial or implausible reading as current. Check
   `MeterData.is_usable`; without a usable reading UDP is silent, HTTP gives nulls
-  and Modbus an error.
+  (energy counters keep their value) and Modbus an error.
 - Positive power is consumption, negative is export.
 - Everything received from the network is untrusted: limit its size, never raise
   out of a server loop, log it with `repr` at debug level. Never log the token.

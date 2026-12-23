@@ -326,6 +326,11 @@ class TestAddressChanges:
         self.run_with(["192.168.1.5", "192.168.1.5"])
         assert advertised.call_count == 2
 
+    def test_survives_a_network_without_usable_interface(self, advertised):
+        advertised.side_effect = [OSError, OSError, advertised.return_value]
+        self.run_with(["192.168.1.5", "192.168.1.5"])
+        assert advertised.return_value.register_service.call_count == 2
+
     def test_advertises_the_configured_device_id(self, advertised):
         self.run_with(["192.168.1.5"])
         service = advertised.return_value.register_service.call_args.args[0]

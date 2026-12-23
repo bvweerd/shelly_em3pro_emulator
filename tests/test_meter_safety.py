@@ -313,7 +313,29 @@ class TestServedStatus:
         assert status["errors"] == ["power_meter_failure"]
         assert status["total_act_power"] is None
         assert status["a_act_power"] is None
-        assert server._get_emdata_status()["total_act"] is None
+
+    def test_http_keeps_the_energy_counters(self, ha, clock, device):
+        """A counter does not steer a battery, and clients such as the Shelly
+        integration of Home Assistant fail on null."""
+        ha.set("sensor.used", 500)
+        ha.set("sensor.imported", 12.5, "kWh")
+        manager = make_manager(
+            ha,
+            DSMRConfig(
+                auto_discover=False,
+                single_phase={"power": "sensor.used"},
+                totals=TotalsConfig(energy_delivered="sensor.imported"),
+            ),
+        )
+        server = HTTPServer(device, manager, "127.0.0.1", 0)
+        assert server._get_emdata_status()["total_act"] is None, "never read"
+
+        poll(manager)
+        clock[0] += 3600
+        assert not manager.get_data().is_usable
+        status = server._get_emdata_status()
+        assert status["total_act"] == 12500
+        assert None not in status.values()
 
     def test_current_reading_has_no_error(self):
         data = MeterData(

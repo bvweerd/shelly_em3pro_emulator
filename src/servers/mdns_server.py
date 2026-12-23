@@ -91,7 +91,11 @@ class MDNSServer(threading.Thread):
             logger.warning(
                 f"mDNS: Could not bind to specific interface, using all: {e}"
             )
-            self.zeroconf = Zeroconf()
+            try:
+                self.zeroconf = Zeroconf()
+            except OSError as error:  # run() tries again
+                logger.error(f"mDNS: No usable network interface: {error}")
+                return
 
         logger.info(f"mDNS: Using IP address {ip_address} for advertisement.")
 
