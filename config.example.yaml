@@ -48,14 +48,15 @@ dsmr:
   # AUTO-DISCOVERY (default: true)
   # When enabled, the emulator automatically discovers DSMR entities
   # from Home Assistant. This is the recommended setting.
-  # Set to false only if you need to manually specify entities.
+  # Entities that you specify below go before the discovered ones.
+  # Set to false to use only the entities you specify.
   auto_discover: true
 
   # ============================================================
-  # MANUAL CONFIGURATION (only used when auto_discover: false)
+  # MANUAL CONFIGURATION (goes before auto-discovery)
   # ============================================================
-  # Uncomment and configure the sections below if you disable
-  # auto-discovery and want to manually specify entity IDs.
+  # Uncomment and configure the sections below if auto-discovery
+  # finds the wrong entities or misses one.
 
   # Option 1: Single phase (net power - positive = consumption, negative = production)
   # single_phase:

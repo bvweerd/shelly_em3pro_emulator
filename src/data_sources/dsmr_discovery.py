@@ -11,7 +11,9 @@ logger = get_logger(__name__)
 
 
 # Common DSMR entity patterns
-# Based on actual Home Assistant DSMR integration entity naming
+# Based on actual Home Assistant DSMR integration entity naming. Since 2023.6 it
+# names new entities in the language of Home Assistant, for example in Dutch
+# sensor.electricity_meter_energieverbruik (W) and ..._energieverbruik_totaal (kWh).
 # Supports: DSMR 5.0 (NL), DSMR 4.2 (NL), DSMR 4.0 (BE/Fluvius), Luxembourg meters
 #
 # OBIS Code Reference (electricity):
@@ -43,8 +45,11 @@ DSMR_PATTERNS = {
         r"sensor\..*current_electricity_usage$",
         r"sensor\..*power_delivered$",  # HA DSMR standard naming
         r"sensor\.dsmr.*power$",
+        r"sensor\..*energieverbruik$",  # HA DSMR in Dutch
+        r"sensor\..*verbruikt_vermogen$",  # Dutch
         r"sensor\..*elektriciteit.*vermogen$",  # Dutch
         r"sensor\..*fluvius.*consumption$",  # Belgian Fluvius
+        r"sensor\..*consommation_d_electricite$",  # HA DSMR in French
         r"sensor\..*electricite.*puissance$",  # French/Luxembourg
     ],
     "power_production": [
@@ -52,8 +57,12 @@ DSMR_PATTERNS = {
         r"sensor\..*electricity.*power_production$",
         r"sensor\..*current_electricity_delivery$",
         r"sensor\..*power_returned$",  # HA DSMR standard naming
+        r"sensor\..*energieproductie$",  # HA DSMR in Dutch
+        r"sensor\..*geproduceerd_vermogen$",  # Dutch
+        r"sensor\..*teruggeleverd_vermogen$",  # Dutch
         r"sensor\..*teruglevering$",  # Dutch
         r"sensor\..*fluvius.*production$",  # Belgian Fluvius
+        r"sensor\..*production_d_electricite$",  # HA DSMR in French
         r"sensor\..*electricite.*injection$",  # French/Luxembourg
     ],
     # Per-phase power patterns (OBIS 1-0:21.7.0, 1-0:41.7.0, 1-0:61.7.0 positive)
@@ -65,6 +74,9 @@ DSMR_PATTERNS = {
         r"sensor\..*power_consumption.*l1$",
         r"sensor\..*power_consumption.*phase.*l1$",
         r"sensor\..*active_power_l1$",
+        r"sensor\..*energieverbruik.*l1$",  # HA DSMR in Dutch
+        r"sensor\..*consommation_electrique.*l1$",  # HA DSMR in French
+        r"sensor\..*verbruikt_vermogen.*l1$",  # Dutch
         r"sensor\..*vermogen.*l1$",  # Dutch
     ],
     "power_consumption_l2": [
@@ -74,6 +86,9 @@ DSMR_PATTERNS = {
         r"sensor\..*power_consumption.*l2$",
         r"sensor\..*power_consumption.*phase.*l2$",
         r"sensor\..*active_power_l2$",
+        r"sensor\..*energieverbruik.*l2$",  # HA DSMR in Dutch
+        r"sensor\..*consommation_electrique.*l2$",  # HA DSMR in French
+        r"sensor\..*verbruikt_vermogen.*l2$",  # Dutch
         r"sensor\..*vermogen.*l2$",  # Dutch
     ],
     "power_consumption_l3": [
@@ -83,6 +98,9 @@ DSMR_PATTERNS = {
         r"sensor\..*power_consumption.*l3$",
         r"sensor\..*power_consumption.*phase.*l3$",
         r"sensor\..*active_power_l3$",
+        r"sensor\..*energieverbruik.*l3$",  # HA DSMR in Dutch
+        r"sensor\..*consommation_electrique.*l3$",  # HA DSMR in French
+        r"sensor\..*verbruikt_vermogen.*l3$",  # Dutch
         r"sensor\..*vermogen.*l3$",  # Dutch
     ],
     # Per-phase power returned (OBIS 1-0:22.7.0, 1-0:42.7.0, 1-0:62.7.0 negative)
@@ -93,6 +111,10 @@ DSMR_PATTERNS = {
         r"sensor\..*power_returned_l1$",  # HA DSMR standard naming
         r"sensor\..*power_production.*l1$",
         r"sensor\..*power_returned.*l1$",
+        r"sensor\..*energieproductie.*l1$",  # HA DSMR in Dutch
+        r"sensor\..*production_electrique.*l1$",  # HA DSMR in French
+        r"sensor\..*geproduceerd_vermogen.*l1$",  # Dutch
+        r"sensor\..*teruggeleverd_vermogen.*l1$",  # Dutch
         r"sensor\..*teruglevering.*l1$",  # Dutch
     ],
     "power_production_l2": [
@@ -101,6 +123,10 @@ DSMR_PATTERNS = {
         r"sensor\..*power_returned_l2$",  # HA DSMR standard naming
         r"sensor\..*power_production.*l2$",
         r"sensor\..*power_returned.*l2$",
+        r"sensor\..*energieproductie.*l2$",  # HA DSMR in Dutch
+        r"sensor\..*production_electrique.*l2$",  # HA DSMR in French
+        r"sensor\..*geproduceerd_vermogen.*l2$",  # Dutch
+        r"sensor\..*teruggeleverd_vermogen.*l2$",  # Dutch
         r"sensor\..*teruglevering.*l2$",  # Dutch
     ],
     "power_production_l3": [
@@ -109,6 +135,10 @@ DSMR_PATTERNS = {
         r"sensor\..*power_returned_l3$",  # HA DSMR standard naming
         r"sensor\..*power_production.*l3$",
         r"sensor\..*power_returned.*l3$",
+        r"sensor\..*energieproductie.*l3$",  # HA DSMR in Dutch
+        r"sensor\..*production_electrique.*l3$",  # HA DSMR in French
+        r"sensor\..*geproduceerd_vermogen.*l3$",  # Dutch
+        r"sensor\..*teruggeleverd_vermogen.*l3$",  # Dutch
         r"sensor\..*teruglevering.*l3$",  # Dutch
     ],
     # Voltage patterns (OBIS 1-0:32.7.0, 1-0:52.7.0, 1-0:72.7.0)
@@ -119,6 +149,7 @@ DSMR_PATTERNS = {
         r"sensor\..*voltage.*phase.*l1$",
         r"sensor\..*voltage_phase_l1$",  # HA DSMR standard naming
         r"sensor\..*spanning.*l1$",  # Dutch
+        r"sensor\..*tension.*l1$",  # HA DSMR in French
     ],
     "voltage_l2": [
         r"sensor\..*voltage.*l2$",
@@ -126,6 +157,7 @@ DSMR_PATTERNS = {
         r"sensor\..*voltage.*phase.*l2$",
         r"sensor\..*voltage_phase_l2$",  # HA DSMR standard naming
         r"sensor\..*spanning.*l2$",  # Dutch
+        r"sensor\..*tension.*l2$",  # HA DSMR in French
     ],
     "voltage_l3": [
         r"sensor\..*voltage.*l3$",
@@ -133,6 +165,7 @@ DSMR_PATTERNS = {
         r"sensor\..*voltage.*phase.*l3$",
         r"sensor\..*voltage_phase_l3$",  # HA DSMR standard naming
         r"sensor\..*spanning.*l3$",  # Dutch
+        r"sensor\..*tension.*l3$",  # HA DSMR in French
     ],
     # Current patterns (OBIS 1-0:31.7.0, 1-0:51.7.0, 1-0:71.7.0)
     # INSTANTANEOUS_CURRENT_L1/L2/L3
@@ -142,6 +175,7 @@ DSMR_PATTERNS = {
         r"sensor\..*current.*phase.*l1$",
         r"sensor\..*current_phase_l1$",  # HA DSMR standard naming
         r"sensor\..*stroom.*l1$",  # Dutch
+        r"sensor\..*intensite.*l1$",  # HA DSMR in French
         r"sensor\..*courant.*l1$",  # French/Luxembourg
     ],
     "current_l2": [
@@ -150,6 +184,7 @@ DSMR_PATTERNS = {
         r"sensor\..*current.*phase.*l2$",
         r"sensor\..*current_phase_l2$",  # HA DSMR standard naming
         r"sensor\..*stroom.*l2$",  # Dutch
+        r"sensor\..*intensite.*l2$",  # HA DSMR in French
         r"sensor\..*courant.*l2$",  # French/Luxembourg
     ],
     "current_l3": [
@@ -158,6 +193,7 @@ DSMR_PATTERNS = {
         r"sensor\..*current.*phase.*l3$",
         r"sensor\..*current_phase_l3$",  # HA DSMR standard naming
         r"sensor\..*stroom.*l3$",  # Dutch
+        r"sensor\..*intensite.*l3$",  # HA DSMR in French
         r"sensor\..*courant.*l3$",  # French/Luxembourg
     ],
     # Energy totals (sum of tariffs or direct total)
@@ -166,13 +202,16 @@ DSMR_PATTERNS = {
         r"sensor\..*total.*energy.*consumption$",
         r"sensor\..*total_energy_import$",  # Alternative naming
         r"sensor\..*energie.*verbruik.*totaal$",  # Dutch
+        r"sensor\..*consommation_d_energie_total$",  # HA DSMR in French
     ],
     "energy_production_total": [
         r"sensor\..*energy_production.*total$",
         r"sensor\..*energy_returned.*total$",
         r"sensor\..*total.*energy.*returned$",
         r"sensor\..*total_energy_export$",  # Alternative naming
+        r"sensor\..*energieproductie_totaal$",  # HA DSMR in Dutch
         r"sensor\..*energie.*teruglevering.*totaal$",  # Dutch
+        r"sensor\..*production_d_energie_total$",  # HA DSMR in French
     ],
     # Tariff-based energy (OBIS 1-0:1.8.1/2, 1-0:2.8.1/2)
     # ELECTRICITY_USED_TARIFF_1/2, ELECTRICITY_DELIVERED_TARIFF_1/2
@@ -184,6 +223,7 @@ DSMR_PATTERNS = {
         r"sensor\..*energy_delivered.*tariff?.*1$",  # HA DSMR naming variant
         r"sensor\..*energie.*dal$",  # Dutch (low tariff)
         r"sensor\..*energie.*tarief.*1$",  # Dutch
+        r"sensor\..*consommation_d_energie_tarif_1$",  # HA DSMR in French
     ],
     "energy_consumption_tariff_2": [
         r"sensor\..*energy_consumption.*tariff?.*2$",
@@ -192,25 +232,46 @@ DSMR_PATTERNS = {
         r"sensor\..*energy_delivered.*tariff?.*2$",  # HA DSMR naming variant
         r"sensor\..*energie.*piek$",  # Dutch (peak tariff)
         r"sensor\..*energie.*tarief.*2$",  # Dutch
+        r"sensor\..*consommation_d_energie_tarif_2$",  # HA DSMR in French
     ],
     "energy_production_tariff_1": [
         r"sensor\..*energy_production.*tariff?.*1$",
         r"sensor\..*electricity_delivered_tariff_1$",
         r"sensor\..*energy_returned.*tariff?.*1$",
         r"sensor\..*teruglevering.*dal$",  # Dutch (low tariff)
+        r"sensor\..*energieproductie_tarief_1$",  # HA DSMR in Dutch
         r"sensor\..*teruglevering.*tarief.*1$",  # Dutch
+        r"sensor\..*production_d_energie_tarif_1$",  # HA DSMR in French
     ],
     "energy_production_tariff_2": [
         r"sensor\..*energy_production.*tariff?.*2$",
         r"sensor\..*electricity_delivered_tariff_2$",
         r"sensor\..*energy_returned.*tariff?.*2$",
         r"sensor\..*teruglevering.*piek$",  # Dutch (peak tariff)
+        r"sensor\..*energieproductie_tarief_2$",  # HA DSMR in Dutch
         r"sensor\..*teruglevering.*tarief.*2$",  # Dutch
+        r"sensor\..*production_d_energie_tarif_2$",  # HA DSMR in French
     ],
 }
 
 # Entities that match a pattern but measure something else
 EXCLUDED = re.compile(r"_(sags?|swells?)_", re.IGNORECASE)
+
+# Production, which some of the broader consumption patterns also match. Taking
+# it for consumption would make a battery discharge while the sun shines.
+# "delivered" on its own is not here: DSMR also uses it for what the grid delivers.
+PRODUCTION = re.compile(
+    r"producti|geproduceerd|teruglever|teruggelever|opgewekt|opwek"
+    r"|returned|export|injection|negative|electricity_delivered",
+    re.IGNORECASE,
+)
+
+# The output of solar panels is not what the house returns to the grid.
+SOLAR_OUTPUT = re.compile(
+    r"(solar|zonne(paneel|panelen|_?energie)|omvormer|inverter|onduleur|[._]pv_)"
+    r".*producti",
+    re.IGNORECASE,
+)
 
 # Prefer entities that name the meter, so that for example
 # sensor.dishwasher_power_consumption is not taken for the grid power.
@@ -421,12 +482,14 @@ class DSMRDiscovery:
 
         for name, patterns in DSMR_PATTERNS.items():
             allowed = ALLOWED_UNITS[name.split("_")[0]]
+            not_this = PRODUCTION if "consumption" in name else SOLAR_OUTPUT
             candidates = [
                 entity_id
                 for pattern in patterns
                 for entity_id in entity_ids
                 if re.match(pattern, entity_id, re.IGNORECASE)
                 and not EXCLUDED.search(entity_id)
+                and not not_this.search(entity_id)
                 and units.get(entity_id, allowed[0]) in allowed
             ]
             if not candidates:
@@ -462,15 +525,6 @@ class DSMRDiscovery:
             count=len(matched),
             is_three_phase=result.is_three_phase,
         )
-
-        for consumption in [n for n in matched if n.startswith("power_consumption")]:
-            production = consumption.replace("consumption", "production")
-            if production not in matched:
-                logger.warning(
-                    "No entity found for returned power: export will read as 0 W "
-                    "unless the consumption entity goes negative",
-                    consumption=matched[consumption],
-                )
 
         for name, entity_id in matched.items():
             logger.debug("Discovered entity", name=name, entity_id=entity_id)

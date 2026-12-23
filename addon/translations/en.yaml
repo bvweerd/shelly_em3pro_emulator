@@ -16,7 +16,7 @@ configuration:
     description: "MAC address to report. Leave empty to derive one from the hostname; changing it makes the emulator a new device for the battery"
   auto_discover:
     name: Auto-discover DSMR entities
-    description: Automatically find DSMR sensor entities in Home Assistant (recommended)
+    description: "Automatically find DSMR sensor entities in Home Assistant (recommended). Sensors that you fill in below go before the discovered ones"
   modbus_enabled:
     name: Enable Modbus server
     description: "Modbus TCP server on port 502 (required for most Marstek devices)"

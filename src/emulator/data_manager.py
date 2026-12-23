@@ -71,11 +71,6 @@ class DataManager:
 
         # Run auto-discovery if enabled
         if self._settings.dsmr.auto_discover:
-            if self._settings.dsmr.single_phase or self._settings.dsmr.three_phase:
-                logger.warning(
-                    "Manually configured entities are only a fallback while "
-                    "auto_discover is on; set it to false to use them"
-                )
             self._run_discovery()
 
         self._stop_event.clear()
@@ -110,6 +105,11 @@ class DataManager:
             )
 
             if not discovered.has_power_data():
+                if self._settings.dsmr.has_any_entity():
+                    logger.info(
+                        "No other DSMR entities found; using the filled-in ones"
+                    )
+                    return
                 logger.warning(
                     "No DSMR power entities discovered",
                     hint="Check Home Assistant DSMR integration or configure entities manually",
@@ -141,21 +141,11 @@ class DataManager:
                         "power_returned": discovered.phase_c.power_returned,
                     },
                 }
-                logger.info(
-                    "Discovered three-phase configuration",
-                    phase_a_power=discovered.phase_a.power,
-                    phase_b_power=discovered.phase_b.power,
-                    phase_c_power=discovered.phase_c.power,
-                )
-            else:
+            if discovered.power_total:
                 single_phase = {
                     "power": discovered.power_total,
                     "power_returned": discovered.power_returned_total,
                 }
-                logger.info(
-                    "Discovered single-phase configuration",
-                    power=discovered.power_total,
-                )
 
             totals = TotalsConfig(
                 energy_delivered=discovered.totals.energy_delivered,
@@ -174,43 +164,31 @@ class DataManager:
                 is_three_phase=discovered.is_three_phase,
             )
 
-            logger.info(
-                "DSMR auto-discovery completed successfully",
-                is_three_phase=discovered.is_three_phase,
-            )
-
-            # Log the discovered entities for debugging
-            if discovered.is_three_phase:
-                logger.info(
-                    "Phase A entities",
-                    power=discovered.phase_a.power or "(not found)",
-                    power_returned=discovered.phase_a.power_returned or "(not found)",
-                    current=discovered.phase_a.current or "(not found)",
-                    voltage=discovered.phase_a.voltage or "(not found)",
-                )
-                logger.info(
-                    "Phase B entities",
-                    power=discovered.phase_b.power or "(not found)",
-                    power_returned=discovered.phase_b.power_returned or "(not found)",
-                    current=discovered.phase_b.current or "(not found)",
-                    voltage=discovered.phase_b.voltage or "(not found)",
-                )
-                logger.info(
-                    "Phase C entities",
-                    power=discovered.phase_c.power or "(not found)",
-                    power_returned=discovered.phase_c.power_returned or "(not found)",
-                    current=discovered.phase_c.current or "(not found)",
-                    voltage=discovered.phase_c.voltage or "(not found)",
-                )
-            else:
-                logger.info(
-                    "Single phase entities",
-                    power=discovered.power_total or "(not found)",
-                    power_returned=discovered.power_returned_total or "(not found)",
-                )
+            self._log_chosen_entities()
 
         except Exception as e:
             logger.error("DSMR auto-discovery failed", error=str(e))
+
+    def _log_chosen_entities(self) -> None:
+        """Log the entities in use, and whether export can be measured."""
+        for name, phase in self._phase_configs():
+            logger.info(
+                "Entities in use",
+                phase=name if self._settings.dsmr.is_three_phase() else "total",
+                power=phase.power or "(not found)",
+                power_returned=phase.power_returned or "(not found)",
+                current=phase.current or "(not found)",
+                voltage=phase.voltage or "(not found)",
+            )
+        if incomplete := self._settings.dsmr.power_without_return():
+            logger.warning(
+                "DSMR auto-discovery is incomplete: no sensor for the power returned "
+                "to the grid. Export reads as 0 W, unless the consumption sensor goes "
+                "negative. With solar panels, fill in the sensor for returned power",
+                consumption=incomplete,
+            )
+        else:
+            logger.info("DSMR auto-discovery completed successfully")
 
     def stop(self) -> None:
         """Stop the background polling thread."""

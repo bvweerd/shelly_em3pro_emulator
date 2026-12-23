@@ -57,12 +57,13 @@ of the emulator if it is not found, and set the battery to *Self-Adaptation*.
 [`config.example.yaml`](config.example.yaml) lists every option.
 
 **Auto-discovery** (`dsmr.auto_discover`, default) recognises the names of the
-Home Assistant DSMR integration and common Dutch, Belgian and French names. The
+Home Assistant DSMR integration in English, Dutch and French, and some other common
+names. In another language, fill in the sensors yourself. The
 log shows which sensors were chosen: check them once, above all that the *return*
 sensors are there if you have solar panels.
 
-**Manual entities**: set `auto_discover` to `false` and fill in `three_phase` or
-`single_phase`. Give both `power` and `power_returned`, unless `power` is a net
+**Manual entities**: fill in `three_phase` or `single_phase`. They go before the
+discovered ones; set `auto_discover` to `false` to use nothing else. Give both `power` and `power_returned`, unless `power` is a net
 value that goes negative on export.
 
 Units (W/kW/MW, Wh/kWh/MWh) are converted. What the meter does not supply is
