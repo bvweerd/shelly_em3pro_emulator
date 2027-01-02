@@ -66,6 +66,22 @@ def test_real_device_layout_in_one_read(client):
     assert powers == [3000, 1150, 850, 1000]
 
 
+def test_device_identification(client, shelly_device):
+    """Function 43/14: the names of a Shelly, not those of pymodbus."""
+    client.sock.sendall(struct.pack(">HHHBBBBB", 1, 0, 5, 1, 0x2B, 0x0E, 0x02, 0))
+    body = client.sock.recv(1024)[6:]
+    # unit, function, MEI type, read code, conformity, more, next, object count
+    assert body[1:3] == b"\x2b\x0e"
+    objects, rest = {}, body[8:]
+    while rest:
+        number, size = rest[0], rest[1]
+        objects[number], rest = rest[2 : 2 + size].decode(), rest[2 + size :]
+    assert objects[0x00] == "Shelly"
+    assert objects[0x01] == shelly_device.model
+    assert objects[0x02] == shelly_device.firmware_version
+    assert objects[0x04] == "Shelly Pro 3EM"
+
+
 def test_export_is_negative(client, sample_meter_data):
     sample_meter_data.phase_a.power = 0
     sample_meter_data.phase_a.power_returned = 2500
