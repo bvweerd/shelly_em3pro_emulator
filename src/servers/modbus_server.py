@@ -4,7 +4,7 @@ import asyncio
 import threading
 
 from pymodbus.constants import ExcCodes
-from pymodbus.pdu.device import ModbusDeviceIdentification
+from pymodbus.pdu import ModbusControlBlock, ModbusDeviceIdentification
 from pymodbus.server import ModbusTcpServer
 from pymodbus.simulator import DataType, SimData, SimDevice
 
@@ -116,10 +116,9 @@ class ModbusServer:
                 for first, count in blocks
             ],
             action=self._on_request,
+            mcb=ModbusControlBlock(identity=identity),
         )
-        server = ModbusTcpServer(
-            device, identity=identity, address=(self._host, self._port)
-        )
+        server = ModbusTcpServer(device, address=(self._host, self._port))
         self._server = server
         await server.serve_forever(background=True)
         logger.info("Modbus server started", host=self._host, port=self._port)
